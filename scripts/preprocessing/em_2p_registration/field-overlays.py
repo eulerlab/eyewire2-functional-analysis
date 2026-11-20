@@ -34,7 +34,7 @@
 #
 # Besides the pictures, one number per field that does not use the ROIs or
 # the matches: the shift at which the 2p image best correlates with the EM
-# soma map (all somata).
+# nucleus map (all nuclei).
 #
 # Figures go to `./figures/field_overlays/`; EM composites are cached in
 # `<workspace>/data/em-2p-field-overlays/`.
@@ -95,7 +95,7 @@ def savefig(name, dpi=150):
 
 def scale01(img, lo_pct=0.5, hi_pct=99.5):
     lo, hi = np.nanpercentile(img, [lo_pct, hi_pct])
-    return np.clip((img - lo) / (hi - lo), 0, 1)
+    return np.clip((img - lo) / (hi - lo), 0, 1).astype(np.float32)
 
 
 def vox_to_um(s):
@@ -107,6 +107,7 @@ def vox_to_um(s):
 
 # %%
 df_rois, df_fields, _ = data_loader.load_all_dfs(data_loader.DATA_2P)
+df_rois = df_rois[["field", "roi_id", "temporal_nasal_pos_um", "ventral_dorsal_pos_um"]].copy()  # drop traces (memory)
 df_fields = df_fields.set_index("field")
 with open(FIELDS_FILE) as f:
     fits = yaml.safe_load(f)
@@ -118,10 +119,14 @@ for c in ["pred_em", "assigned_nuc", "alt_nuc", "hungarian_nuc"]:
 # Nucleus segment IDs of all master-sheet nuclei, current and past (tile slices were downloaded on
 # different days; root IDs are immutable, so any listed ID found in a slice is that nucleus).
 known = pd.read_csv(NUCLEI_FILE, low_memory=False)
-df_map = pd.read_csv(os.path.join(data_loader.DATA_SS, data_loader.MAP_SHEET))
+# root IDs exceed float64 precision: read them as integers
+df_map = pd.read_csv(os.path.join(data_loader.DATA_SS, data_loader.MAP_SHEET),
+                     dtype={"Latest SegID": "UInt64", "Latest NucID": "UInt64"})
 NUC_IDS = np.unique(np.r_[known.loc[known["kind"] == "nuc", "id"].to_numpy(np.uint64),
                           df_map["Latest NucID"].dropna().to_numpy(np.uint64)])
 print(f"{len(NUC_IDS)} nucleus segment IDs")
+SHEET_SEG_ID = {(r["2p-Field"], int(r["2p-ROI"])): int(r["Latest SegID"])
+                for _, r in df_map.dropna(subset=["2p-ROI", "Latest SegID"]).iterrows()}
 
 tiles = im.list_em_tiles(EM_TILES_DIR)
 prep = im.read_preparation(glob.glob(os.path.join(RAW_2P_DIR, "*.ini"))[0])
@@ -269,88 +274,94 @@ for f, d in fields.items():
     zc = np.c_[d["outline"][:4], np.ones(4)] @ d["plane"]
     print(f"{f}: focal plane at EM z {zc.min():.1f}-{zc.max():.1f} um | |slice z - focal plane z| inside the field: "
           f"median {np.nanmedian(adz):.2f} um, 90% {np.nanpercentile(adz, 90):.2f} um, max {np.nanmax(adz):.2f} um")
+    del d["dz"]  # only needed for this summary
 
 
 # %% [markdown]
-# ### EM somata
+# ### EM cells
 #
-# Nuclei are separate segments in this segmentation. A soma's cross-section
-# is taken as its nucleus plus the segment that encloses it (the most common
-# other segment in a thin ring around the nucleus), cleaned of thin
-# processes (opening) and limited to `SOMA_MAX_UM` beyond the nucleus.
+# Nuclei are separate segments in this segmentation, lying inside their
+# cell's segment. Each matched ROI's EM cell is drawn as its nucleus and its
+# cell segment (the sheet's `Latest SegID`) in the slice: the piece of that
+# segment nearest the nucleus centre, with the nucleus filled in, within
+# `SOMA_MAX_UM` of the centre, i.e. mostly the soma in this layer. Where the
+# sheet's Seg ID is not in the slice (edited since the slice was downloaded)
+# and for cells without a sheet entry, the cell segment is the one most
+# common in a thin ring around the nucleus.
 
 # %%
-SOMA_RING_UM = (0.15, 0.6)
-SOMA_MAX_UM = 6.0
-SOMA_OPEN_UM = 0.6
+SOMA_MAX_UM = 12.0  # cell segment drawn up to this far from the nucleus centre
+NUC_SNAP_UM = 1.5  # nucleus segment searched this far from the listed nucleus centre
+SOMA_RING_UM = (0.15, 0.6)  # ring around the nucleus that names the cell segment
 
 
-def soma_labels(seg):
-    """Integer soma label image (0: none) and the nucleus segment ID of each label (index label - 1)."""
-    nuc = np.where(np.isin(seg, NUC_IDS), seg, 0)
-    ids = np.unique(nuc)
-    ids = ids[ids != 0]
-    nuc_i = np.where(nuc != 0, np.searchsorted(ids, nuc) + 1, 0)
-    out = np.zeros(seg.shape, np.int32)
-    pad = int(np.ceil(SOMA_MAX_UM / RES)) + 2
-    disk = int(round(SOMA_OPEN_UM / RES))
-    yy, xx = np.mgrid[-disk:disk + 1, -disk:disk + 1]
-    footprint = yy ** 2 + xx ** 2 <= disk ** 2
-    for k, sl in enumerate(ndimage.find_objects(nuc_i), start=1):
-        if sl is None:
-            continue
-        r0, c0 = max(sl[0].start - pad, 0), max(sl[1].start - pad, 0)
-        r1, c1 = min(sl[0].stop + pad, seg.shape[0]), min(sl[1].stop + pad, seg.shape[1])
-        n = nuc_i[r0:r1, c0:c1] == k
-        s = seg[r0:r1, c0:c1]
-        dist = ndimage.distance_transform_edt(~n) * RES
-        ring = (dist > SOMA_RING_UM[0]) & (dist < SOMA_RING_UM[1])
-        vals = s[ring]
-        vals = vals[(vals != 0) & (nuc_i[r0:r1, c0:c1][ring] == 0)]
-        soma = n.copy()
-        if len(vals):
-            u, cnt = np.unique(vals, return_counts=True)
-            body = (s == u[np.argmax(cnt)]) & (dist < SOMA_MAX_UM)
-            body = ndimage.binary_opening(body, structure=footprint)
-            comp, _ = ndimage.label(body | n)
-            soma = ndimage.binary_fill_holes(comp == comp[n][0])
-        view = out[r0:r1, c0:c1]
-        view[soma & (view == 0)] = k
-    return out, ids
+def cell_masks(seg, is_nuc, rc, sid=None):
+    """Nucleus and cell segment of the EM cell whose nucleus centre is at pixel rc = (row, col).
 
-
-def label_outlines(lab, win):
-    """Outlines of an integer label image in EM um: {label: [(n, 2) xy arrays]}."""
-    A = window_affine(win)
-    out = {}
-    for k, sl in enumerate(ndimage.find_objects(lab), start=1):
-        if sl is None:
-            continue
-        crop = np.pad(lab[sl] == k, 1).astype(float)
-        off = np.array([sl[0].start - 1, sl[1].start - 1])
-        out[k] = [im.apply_affine(A, c + off) for c in find_contours(crop, 0.5)]
+    Returns crop-sized boolean masks `soma` (cell segment piece nearest the centre, nucleus and other
+    holes filled) and `nucleus`, the crop `offset`, the cell segment ID used and its `source`
+    ("sheet": `sid` found in the slice, "ring": segment around the nucleus, "nucleus only", "none").
+    """
+    h = int(SOMA_MAX_UM / RES)
+    r0, c0 = max(rc[0] - h, 0), max(rc[1] - h, 0)
+    s = seg[r0:rc[0] + h + 1, c0:rc[1] + h + 1]
+    nuc = is_nuc[r0:rc[0] + h + 1, c0:rc[1] + h + 1]
+    out = {"soma": np.zeros(s.shape, bool), "nucleus": np.zeros(s.shape, bool), "offset": (r0, c0), "sid": 0,
+           "source": "none"}
+    if s.size == 0 or not (0 <= rc[0] - r0 < s.shape[0] and 0 <= rc[1] - c0 < s.shape[1]):
+        return out
+    yy, xx = np.indices(s.shape)
+    d2 = ((yy - (rc[0] - r0)) ** 2 + (xx - (rc[1] - c0)) ** 2) * RES ** 2
+    if nuc.any():
+        j = np.unravel_index(np.argmin(np.where(nuc, d2, np.inf)), s.shape)
+        if d2[j] <= NUC_SNAP_UM ** 2:
+            lab, _ = ndimage.label(s == s[j])
+            out["nucleus"] = lab == lab[j]
+    if sid is not None and (s == sid).any():
+        out["source"] = "sheet"
+    else:
+        sid = None
+        if out["nucleus"].any():
+            dist = ndimage.distance_transform_edt(~out["nucleus"]) * RES
+            v = s[(dist > SOMA_RING_UM[0]) & (dist < SOMA_RING_UM[1]) & ~nuc & (s != 0)]
+            if len(v):
+                u, cnt = np.unique(v, return_counts=True)
+                sid, out["source"] = u[np.argmax(cnt)], "ring"
+    if sid is None:
+        out["soma"] = out["nucleus"]
+        out["source"] = "nucleus only" if out["nucleus"].any() else "none"
+        return out
+    cand = ((s == sid) | out["nucleus"]) & (d2 <= SOMA_MAX_UM ** 2)
+    lab, _ = ndimage.label(cand)
+    j = np.unravel_index(np.argmin(np.where(cand, d2, np.inf)), s.shape)
+    out["soma"] = ndimage.binary_fill_holes(lab == lab[j])
+    out["sid"] = int(sid)
     return out
 
 
-def label_at(lab, win, xy, max_um=1.5):
-    """Label at EM position(s) xy (nearest labelled pixel within max_um), 0 if none."""
-    dist, idx = ndimage.distance_transform_edt(lab == 0, return_indices=True)
-    rc = np.round(im.apply_affine(im.invert_affine(window_affine(win)), np.atleast_2d(xy))).astype(int)
-    rc = np.clip(rc, 0, np.array(lab.shape) - 1)
-    ok = dist[rc[:, 0], rc[:, 1]] * RES <= max_um
-    return np.where(ok, lab[idx[0][rc[:, 0], rc[:, 1]], idx[1][rc[:, 0], rc[:, 1]]], 0)
+def mask_outlines(mask, offset, win):
+    """Outline(s) of a crop mask in EM um."""
+    A = window_affine(win)
+    return [im.apply_affine(A, c - 1 + np.asarray(offset)) for c in find_contours(np.pad(mask, 1).astype(float), 0.5)]
+
+
+def em_cell(d, nuc_xyz, sid=None):
+    """Soma and nucleus outlines (EM um) of the EM cell with nucleus centre `nuc_xyz` (see cell_masks)."""
+    rc = np.round(im.apply_affine(im.invert_affine(window_affine(d["win"])), [nuc_xyz[:2]])[0]).astype(int)
+    m = cell_masks(d["seg"], d["is_nuc"], rc, sid)
+    return {"soma": mask_outlines(m["soma"], m["offset"], d["win"]),
+            "nucleus": mask_outlines(m["nucleus"], m["offset"], d["win"]), "source": m["source"], "sid": m["sid"]}
 
 
 for f, d in fields.items():
-    d["soma"], d["soma_nuc_ids"] = soma_labels(d["seg"])
-    d["soma_outlines"] = label_outlines(d["soma"], d["win"])
+    d["is_nuc"] = np.isin(d["seg"], NUC_IDS)
     sub = check[check["field"] == f].set_index("roi_id")
     d["check"] = sub
-    a = sub["assigned_nuc"].dropna()
-    d["assigned_soma"] = dict(zip(a.index, label_at(d["soma"], d["win"], np.vstack([x[:2] for x in a]))))
-    n_in = (d["soma"][d["inside"]] > 0).mean()
-    print(f"{f}: {len(d['soma_outlines'])} somata cut by the EM composite ({100 * n_in:.0f}% of the field area); "
-          f"{sum(v > 0 for v in d['assigned_soma'].values())} / {len(a)} matched cells among them")
+    d["cells"] = {rid: em_cell(d, r["assigned_nuc"], SHEET_SEG_ID.get((f, rid)))
+                  for rid, r in sub.iterrows() if r["assigned_nuc"] is not None}
+    src = pd.Series([c["source"] for c in d["cells"].values()]).value_counts()
+    print(f"{f}: matched EM cells drawn by "
+          + ", ".join(f"{k} {v}" for k, v in src.items()))
 
 
 # %% [markdown]
@@ -385,9 +396,10 @@ for f, d in fields.items():
 # ## Image-based residual
 #
 # Independent of the ROI outlines and of which cell each ROI was matched
-# to: the 2p image is cross-correlated with the EM soma map (all somata,
-# matched or not) over small shifts inside the field. A peak at zero shift
-# means the 2p image lies on the EM somata as mapped; the peak position is
+# to: the 2p image is cross-correlated with the EM nucleus map (all nuclei
+# in the slice, matched or not; OGB-1 fills the nucleus too) over small
+# shifts inside the field. A peak at zero shift means the 2p image lies on
+# the EM cells as mapped; the peak position is
 # the residual offset of the whole image.
 
 # %%
@@ -420,17 +432,17 @@ resid_rows = []
 for f, d in fields.items():
     inner = ndimage.binary_erosion(d["inside"], iterations=int(SHIFT_SEARCH_UM / RES))
     a = smooth_pool(np.where(inner, d["ogb"], np.nan), 1.0, POOL)
-    b = smooth_pool(np.where(np.isfinite(d["em"]), (d["soma"] > 0).astype(np.float32), np.nan), 1.0, POOL)
+    b = smooth_pool(np.where(np.isfinite(d["em"]), d["is_nuc"].astype(np.float32), np.nan), 1.0, POOL)
     sc = shift_scores(a, b, MAX_SHIFT_PX)
     i, j = np.unravel_index(np.nanargmax(sc), sc.shape)
     d["shift_scores"] = sc
-    d["resid_shift"] = np.array([j - MAX_SHIFT_PX, i - MAX_SHIFT_PX]) * POOL * RES  # EM somata relative to 2p (x, y)
+    d["resid_shift"] = np.array([j - MAX_SHIFT_PX, i - MAX_SHIFT_PX]) * POOL * RES  # EM nuclei relative to 2p (x, y)
     resid_rows.append({"field": f, "r_at_0": sc[MAX_SHIFT_PX, MAX_SHIFT_PX], "r_peak": sc[i, j],
                        "shift_x_um": d["resid_shift"][0], "shift_y_um": d["resid_shift"][1],
                        "shift_um": np.linalg.norm(d["resid_shift"]),
                        "peak_at_search_edge": max(abs(i - MAX_SHIFT_PX), abs(j - MAX_SHIFT_PX)) == MAX_SHIFT_PX})
 resid = pd.DataFrame(resid_rows).set_index("field")
-print("2p image vs EM somata, residual shift of the whole image (EM somata relative to 2p):")
+print("2p image vs EM nuclei, residual shift of the whole image (EM nuclei relative to 2p):")
 print(resid.round(2).to_string())
 
 
@@ -438,8 +450,8 @@ print(resid.round(2).to_string())
 # ## Figures
 #
 # Per field (`01_overlay_<field>.png`), top: whole field, bottom: a zoom.
-# Left: 2p with the ROI outlines. Middle: EM with the outlines of the EM
-# somata matched to an ROI (cyan) and the ROI outlines, coloured by the
+# Left: 2p with the ROI outlines. Middle: EM with the EM cells matched to
+# an ROI (cyan: cell segment, blue: nucleus) and the ROI outlines, coloured by the
 # class of their match in `roi_match_check.csv` (non-confirmed ones
 # labelled). Right: EM with the 2p image in green, no outlines.
 
@@ -455,14 +467,25 @@ def draw_rois(ax, d, color=None, lw=0.8, labels=True):
                         fontsize=9, fontweight="bold", annotation_clip=True)
 
 
-def draw_somata(ax, d, color="cyan", lw=0.9):
-    for k in set(d["assigned_soma"].values()) - {0}:
-        for xy in d["soma_outlines"][k]:
-            ax.plot(*xy.T, c=color, lw=lw)
+SOMA_COLOR, NUC_COLOR = "cyan", "deepskyblue"
+
+
+def draw_cell(ax, cell, color=SOMA_COLOR, nuc_color=NUC_COLOR, lw=1.4, fill_alpha=0.2, ls="-"):
+    for xy in cell["soma"]:
+        if fill_alpha:
+            ax.fill(*xy.T, fc=color, alpha=fill_alpha, lw=0)
+        ax.plot(*xy.T, c=color, lw=lw, ls=ls)
+    for xy in cell["nucleus"]:
+        ax.plot(*xy.T, c=nuc_color, lw=0.6 * lw, ls=ls)
+
+
+def draw_cells(ax, d, **kw):
+    for cell in d["cells"].values():
+        draw_cell(ax, cell, **kw)
 
 
 def overlay_rgb(em01, ogb01, em_w=0.75, g_w=0.75):
-    rgb = np.repeat((np.nan_to_num(em01, nan=0.4) * em_w)[..., None], 3, axis=2)
+    rgb = np.repeat((np.nan_to_num(em01, nan=0.4) * em_w)[..., None], 3, axis=2).astype(np.float32)
     rgb[..., 1] += np.nan_to_num(ogb01) * g_w
     return np.clip(rgb, 0, 1)
 
@@ -482,8 +505,8 @@ for f, d in fields.items():
         ax[0].imshow(d["ogb"], cmap="gray", extent=ext, vmin=0, vmax=1)
         draw_rois(ax[0], d, color="yellow", lw=0.7, labels=False)
         ax[1].imshow(d["em01"], cmap="gray", extent=ext)
-        draw_somata(ax[1], d)
-        draw_rois(ax[1], d, lw=1.0 if row else 0.7)
+        draw_cells(ax[1], d, lw=1.6 if row else 1.0)
+        draw_rois(ax[1], d, lw=1.8 if row else 0.8)
         ax[2].imshow(overlay_rgb(d["em01"], d["ogb_overlay"]), extent=ext)
         for a in ax:
             a.plot(*d["outline"].T, "--", c="m", lw=1)
@@ -495,14 +518,15 @@ for f, d in fields.items():
         ax[0].set_ylabel("EM y (um)")
     counts = d["check"]["class"].value_counts()
     axs[0, 0].set_title(f"{f}: 2p OGB-1 (high-res scan, log scale) + ROI outlines (yellow)")
-    axs[0, 1].set_title("EM at the 2p focal plane + matched EM somata (cyan) + ROIs: "
+    axs[0, 1].set_title("EM at the 2p focal plane + matched EM cells (cyan: Seg ID, blue: nucleus) + ROIs: "
                         + ", ".join(f"{counts.get(k, 0)} {k}" for k in CLASS_COLORS if counts.get(k, 0)), fontsize=10)
-    axs[0, 2].set_title(f"EM + 2p (green); whole-image residual vs EM somata: "
+    axs[0, 2].set_title(f"EM + 2p (green); whole-image residual vs EM nuclei: "
                         f"{resid.loc[f, 'shift_um']:.2f} um (r {resid.loc[f, 'r_at_0']:.2f} -> {resid.loc[f, 'r_peak']:.2f})")
     for k, c in CLASS_COLORS.items():
         if counts.get(k, 0):
             axs[0, 1].plot([], [], c=c, label=f"ROI: {k}")
-    axs[0, 1].plot([], [], c="cyan", label="EM soma matched to an ROI")
+    axs[0, 1].plot([], [], c=SOMA_COLOR, label="EM cell (Seg ID) matched to an ROI")
+    axs[0, 1].plot([], [], c=NUC_COLOR, label="its nucleus")
     axs[0, 1].legend(loc="lower left", fontsize=8, facecolor="0.3", labelcolor="w")
     plt.tight_layout()
     savefig(f"01_overlay_{f}.png", dpi=130)
@@ -511,7 +535,7 @@ for f, d in fields.items():
 # %% [markdown]
 # All fields side by side (`02_all_fields.png`): top, EM + 2p (green) over
 # the whole field; bottom, the zoom with ROI outlines (yellow) and the
-# matched EM somata (cyan).
+# matched EM cells (cyan: cell segment, blue: nucleus).
 
 # %%
 fig, axs = plt.subplots(2, len(fields), figsize=(7 * len(fields), 13.5), gridspec_kw={"height_ratios": [1.15, 1]})
@@ -525,14 +549,14 @@ for j, (f, d) in enumerate(fields.items()):
     n_conf = (d["check"]["class"] == "confirmed").sum()
     axs[0, j].set_title(f"{f}: EM + 2p OGB-1 (green); {n_conf} / {len(d['check'])} ROI matches confirmed")
     axs[1, j].imshow(d["em01"], cmap="gray", extent=ext)
-    draw_somata(axs[1, j], d)
-    draw_rois(axs[1, j], d, lw=1.0)
+    draw_cells(axs[1, j], d)
+    draw_rois(axs[1, j], d, lw=1.8)
     axs[1, j].set_xlim(zb[0], zb[1])
     axs[1, j].set_ylim(zb[2], zb[3])
     axs[1, j].set_xlabel("EM x (um)")
 axs[0, 0].set_ylabel("EM y (um)")
 axs[1, 0].set_ylabel("EM y (um)")
-axs[1, 0].set_title("zoom: EM + ROI outlines (yellow) + matched EM somata (cyan)", loc="left")
+axs[1, 0].set_title("zoom: EM + ROI outlines (yellow) + matched EM cells (cyan: Seg ID, blue: nucleus)", loc="left")
 plt.tight_layout()
 savefig("02_all_fields.png", dpi=110)
 
@@ -542,9 +566,9 @@ savefig("02_all_fields.png", dpi=110)
 #
 # Every ROI whose match is not confirmed, as a 2p / EM pair of crops around
 # the ROI (`03_flagged_rois.png`). 2p: ROI outline. EM: ROI outline, the
-# assigned EM cell (cyan: soma outline at this depth if cut, + nucleus
-# centre) and the alternative (red: the nucleus the one-to-one assignment
-# prefers, else the nearest other nucleus). `dz`: nucleus centre depth
+# assigned EM cell (cyan: cell segment and nucleus at this depth if cut,
+# + nucleus centre) and the alternative (red, dashed: the nucleus the
+# one-to-one assignment prefers, else the nearest other nucleus). `dz`: nucleus centre depth
 # minus the focal-plane depth at the ROI.
 
 # %%
@@ -573,12 +597,11 @@ for k, (f, rid) in enumerate(flagged):
         ax.set_xlim(c[0] - CROP_HALF_UM, c[0] + CROP_HALF_UM)
         ax.set_ylim(c[1] + CROP_HALF_UM, c[1] - CROP_HALF_UM)
     alt = r["hungarian_nuc"] if r["hungarian_nuc"] is not None and r["hungarian_agrees"] is False else r["alt_nuc"]
-    for nuc_xyz, col in [(r["assigned_nuc"], "cyan"), (alt, "red")]:
+    for nuc_xyz, col in [(r["assigned_nuc"], SOMA_COLOR), (alt, "red")]:
         if nuc_xyz is None:
             continue
-        lab = label_at(d["soma"], d["win"], nuc_xyz[:2])[0]
-        for xy in d["soma_outlines"].get(lab, []):
-            aem.plot(*xy.T, c=col, lw=1.2, ls="-" if col == "cyan" else "--")
+        cell = d["cells"][rid] if col == SOMA_COLOR else em_cell(d, nuc_xyz)
+        draw_cell(aem, cell, color=col, nuc_color=col, lw=1.2, fill_alpha=0.15, ls="-" if col == SOMA_COLOR else "--")
         aem.plot(*nuc_xyz[:2], "+", c=col, ms=12, mew=2)
     z_roi = np.r_[c, 1] @ d["plane"]
     txt = f"{f} ROI {rid} ({r['sheet_index']}): {r['class']}"
@@ -594,7 +617,7 @@ savefig("03_flagged_rois.png", dpi=110)
 
 # %% [markdown]
 # Image-based residual per field (`04_image_residual.png`): correlation of
-# the 2p image with the EM soma map over shifts; the cross marks zero shift.
+# the 2p image with the EM nucleus map over shifts; the cross marks zero shift.
 
 # %%
 fig, axs = plt.subplots(1, len(fields), figsize=(4.2 * len(fields), 4))
@@ -604,8 +627,8 @@ for ax, (f, d) in zip(axs, fields.items()):
     ax.plot(0, 0, "c+", ms=12, mew=1.5)
     ax.plot(*d["resid_shift"], "o", mfc="none", c="w", ms=10)
     ax.set_title(f"{f}: peak at ({d['resid_shift'][0]:+.2f}, {d['resid_shift'][1]:+.2f}) um", fontsize=10)
-    ax.set_xlabel("EM soma shift x (um)")
+    ax.set_xlabel("EM nucleus shift x (um)")
     plt.colorbar(h, ax=ax, shrink=0.8, label="r")
-axs[0].set_ylabel("EM soma shift y (um)")
+axs[0].set_ylabel("EM nucleus shift y (um)")
 plt.tight_layout()
 savefig("04_image_residual.png")

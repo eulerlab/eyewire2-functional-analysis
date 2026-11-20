@@ -38,7 +38,8 @@
 # flag: an ROI near such a candidate may belong to a cell missing from the
 # list.
 #
-# Writes `roi_match_check.csv` next to this script and figures to
+# Writes `roi_match_check.csv` (per ROI) and `roi_match_fields.yaml` (per-field
+# 2p -> EM affine and focal plane) next to this script and figures to
 # `./figures/roi_match_check/`.
 
 # %%
@@ -61,6 +62,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FIG_DIR = os.path.join(HERE, "figures", "roi_match_check")
 os.makedirs(FIG_DIR, exist_ok=True)
 OUT_FILE = os.path.join(HERE, "roi_match_check.csv")
+FIELDS_FILE = os.path.join(HERE, "roi_match_fields.yaml")
 
 WORKSPACE = os.path.abspath(os.path.join(PROJECT_ROOT, ".."))
 with open(os.path.join(WORKSPACE, "config.yaml")) as f:
@@ -450,6 +452,21 @@ print(flagged[cols].round(2).to_string(index=False))
 
 df.drop(columns=[c for c in df.columns if c.startswith("_")] + ["match_free_disagrees"]).round(3).to_csv(OUT_FILE, index=False)
 print(f"wrote {OUT_FILE}")
+
+# per-field maps, for the image overlays (field-overlays.py)
+field_fits = {f: {
+    "affine_2p_to_em": np.round(fit["A"], 6).tolist(),
+    "affine_2p_to_em_match_free": np.round(free[f]["A"], 6).tolist(),
+    "focal_plane_z_um": np.round(fit["plane"], 6).tolist(),
+    "sigma_xy_um": round(fit["sigma"], 3), "sigma_z_um": round(fit["sigma_z"], 3),
+    "n_matched": fit["n_matched"], "n_fit_inliers": fit["n_inliers"],
+} for f, fit in fits.items()}
+with open(FIELDS_FILE, "w") as fh:
+    fh.write("# Per-field 2p -> EM maps fit by roi-match-check.py. 2p: (temporal_nasal_pos_um, ventral_dorsal_pos_um)\n"
+             "# of df_rois; EM: (x, y) um. affine_2p_to_em: robust affine on the field's manual matches;\n"
+             "# _match_free: found without them (blob search + ICP). focal_plane_z_um: (a, b, c) with EM z = a*x + b*y + c.\n")
+    yaml.safe_dump(field_fits, fh, sort_keys=False, default_flow_style=None)
+print(f"wrote {FIELDS_FILE}")
 
 # %% [markdown]
 # ## Figures

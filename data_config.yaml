@@ -7,4 +7,4 @@ root: "../huggingface/eyewire2-data"
 # These are dated/versioned -- check data/spreadsheets/ for the current filenames
 # before updating.
 main_all_cells_sheet: "Eyewire II Proofread Cells Main List - All Cells 2026-09-16.csv"
-map_sheet: "Eyewire II Proofread Cells Main List - EM-2p-mapping 2026-09-16.csv"
+map_sheet: "Eyewire II Proofread Cells Main List - EM-2p-mapping 2026-11-21.csv"

@@ -6,11 +6,10 @@ It holds all decisions from the ROI match review, including the three re-check c
 
 ## Needs Y mounted
 
-- [ ] Rerun `roi-match-check.py` on the final sheet. It reads nuc-finder's `known_ids.csv` on Y,
-  the list of every EM GCL nucleus used to search for alternative cells.
-  It rewrites `roi_match_check.csv` and `roi_match_fields.yaml`, which currently come from the 09-16 sheet.
-- [ ] Then rerun `field-overlays.py`. If the focal planes change, its EM cache misses
-  and it needs the GCL tile slices on Y.
+- [x] Rerun `roi-match-check.py` on the final sheet (2026-11-26): 369 confirmed, 7 offset, 2 conflict
+  (the two split ROIs GCL0 12 and GCL4 77, as decided), 7 ROIs without an EM cell.
+- [ ] Then rerun `field-overlays.py`. All five fields' focal planes changed, so its EM cache misses
+  and it reads the GCL tile slices on Y (~16 MB per slice, roughly 2-3 GB for all fields).
 
 ## Data
 

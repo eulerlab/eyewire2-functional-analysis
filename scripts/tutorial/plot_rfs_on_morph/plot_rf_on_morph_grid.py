@@ -141,5 +141,4 @@ fig.legend(handles=[Line2D([], [], c=plot_rf.CH_COLORS[ch], label=plot_rf.CH_LAB
                       Line2D([], [], c='0.3', ls=':', label='DoG surround (2σ)')],
            loc='lower center', ncol=4, frameon=False, fontsize=8, bbox_to_anchor=(0.5, -0.005))
 fig.savefig(os.path.join(FIG_DIR, f'plot_rf_on_morph_grid{SUFFIX}.pdf'), bbox_inches='tight')
-fig.savefig(os.path.join(FIG_DIR, f'plot_rf_on_morph_grid{SUFFIX}.png'), dpi=150, bbox_inches='tight')
 plt.show()

@@ -146,5 +146,4 @@ axs[3].legend(handles=[Line2D([], [], c=plot_rf.CH_COLORS[ch], label=plot_rf.CH_
 fig.suptitle(f"{row['Cell Type']} ({row.field} ROI {row.roi_id}), test correlation {row.mc_rf_best_cc:.2f}", y=1.02)
 plt.tight_layout()
 fig.savefig(os.path.join(FIG_DIR, f'plot_rf_on_morph_single{SUFFIX}.pdf'), bbox_inches='tight')
-fig.savefig(os.path.join(FIG_DIR, f'plot_rf_on_morph_single{SUFFIX}.png'), dpi=200, bbox_inches='tight')
 plt.show()

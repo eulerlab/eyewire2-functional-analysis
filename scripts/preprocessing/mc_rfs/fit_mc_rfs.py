@@ -53,7 +53,7 @@ parser.add_argument('--merge', action='store_true', help='Only merge the cached 
 parser.add_argument('--data-2p', default=None, help='data-2p folder (default: data_loader.DATA_2P).')
 parser.add_argument('--out-dir', default=None, help='Output folder (default: the data-2p folder).')
 parser.add_argument('--n-cpus', type=int, default=None, help='Limit the number of CPU threads.')
-parser.add_argument('--batch-size', type=int, default=128,
+parser.add_argument('--batch-size', type=int, default=32,
                     help='Max. number of ROIs of a field fitted jointly (lower it if the GPU runs out of memory).')
 parser.add_argument('--max-rois', type=int, default=None, help='Only fit the first N ROIs per field (for tests).')
 parser.add_argument('--roi-ids', default=None, help='Only fit these ROI ids, comma-separated (for tests).')
@@ -66,6 +66,11 @@ if args.n_cpus:
     if hasattr(os, 'sched_setaffinity'):
         os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:args.n_cpus])
 
+# GEMM autotuning allocates scratch copies of the operands (here ~3 GB for the design matrix) and fails when the GPU is
+# nearly full; the default heuristics are fine for these matmuls.
+os.environ['XLA_FLAGS'] = os.environ.get('XLA_FLAGS', '') + ' --xla_gpu_autotune_level=0'
+
+import gc  # noqa: E402
 import hashlib  # noqa: E402
 import pickle  # noqa: E402
 import shutil  # noqa: E402
@@ -282,7 +287,9 @@ def fit_field(df_field):
         t0 = time.time()
         fit_paths(batch, x)
         print(f'  paths of {len(batch)} ROIs in {time.time() - t0:.0f} s', flush=True)
+    x.delete()  # free the device buffer now (del alone can leave it alive while the GPU is nearly full)
     del x
+    gc.collect()
     x = glm.to_device(feats[train_idxs])
     os.makedirs(os.path.join(CACHE_DIR, SETTINGS_KEY), exist_ok=True)
     for batch in batches:

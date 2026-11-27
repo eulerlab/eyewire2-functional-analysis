@@ -47,6 +47,32 @@ def standardize_stim(stim: np.ndarray, frame_mask: np.ndarray | None = None) -> 
     return stim / (ref - ref.mean(axis=0, keepdims=True)).std(axis=(0, 1, 2), keepdims=True)
 
 
+def onoff_stim(stim: np.ndarray, smooth_sd_frames: float = 0.) -> np.ndarray:
+    """Split a stimulus into ON (brightening) and OFF (darkening) inputs: the rectified temporal derivative.
+
+    Per pixel and channel, ``d(t) = s(t) - s(t - 1)`` of the stimulus (optionally smoothed in time with a Gaussian of SD
+    ``smooth_sd_frames`` first, so that frame-to-frame noise is not rectified), divided by the SD of ``d`` per channel,
+    and split into ``on = max(d, 0)`` and ``off = max(-d, 0)``. A linear model on ``s`` corresponds to opposite filters
+    on ``on`` and ``off`` (a filter on ``d`` is a filter on ``s`` up to the stimulus before the filter window), so the
+    linear model is a special case; ON-OFF cells have filters of the same sign on both.
+
+    Args:
+        stim: Stimulus of shape ``(n_frames, ny, nx, n_channels)``.
+        smooth_sd_frames: SD (frames) of the Gaussian smoothing in time before the derivative (0: none).
+
+    Returns:
+        np.ndarray: float32 of shape ``(n_frames, ny, nx, 2 * n_channels)``: all ON channels, then all OFF channels.
+    """
+    s = np.asarray(stim, dtype=np.float32)
+    if smooth_sd_frames > 0:
+        from scipy.ndimage import gaussian_filter1d
+        s = gaussian_filter1d(s, smooth_sd_frames, axis=0, mode='nearest')
+    d = np.zeros_like(s)
+    d[1:] = np.diff(s, axis=0)
+    d /= np.maximum(d.std(axis=(0, 1, 2), keepdims=True), np.finfo(np.float32).tiny)
+    return np.concatenate([np.maximum(d, 0.), np.maximum(-d, 0.)], axis=-1)
+
+
 def get_rf_shifts(dt: float, dur_past_s: float, dur_future_s: float) -> tuple[np.ndarray, np.ndarray]:
     """Frame shifts and the corresponding RF time axis in seconds."""
     shifts = np.arange(-int(round(dur_past_s / dt)), int(round(dur_future_s / dt)) + 1)
@@ -79,7 +105,8 @@ def compute_basis_features(stim: np.ndarray, shifts: np.ndarray, basis_t: np.nda
             lagged[-shift:] = s[:n_frames + shift]
         else:
             lagged[:n_frames - shift] = s[shift:]
-        feats += basis_t[j][None, :, None].astype(np.float32) * lagged[:, None, :]
+        for k in np.flatnonzero(basis_t[j]):  # B-splines: few basis functions per lag; no full-size temporaries
+            feats[:, k, :] += np.float32(basis_t[j, k]) * lagged
     return feats.reshape(n_frames, -1)
 
 
@@ -159,7 +186,7 @@ def draw_srf_fit(ax, params: dict, shape: tuple[int, int], color, transform=None
 
 def fit_srfs(srfs: np.ndarray, kind: str = 'dog', center_prior_sd: float = 4., center_prior_weight: float = 0.05,
              coupling_weight: float = 0.05, surround_ratio: tuple[float, float] = (2., 10.),
-             sigma_init: tuple[float, ...] = (1.5, 4.)) -> tuple[np.ndarray, list[dict]]:
+             sigma_init: tuple[float, ...] = (1.5, 4.), center_prior_radius: float = 0.) -> tuple[np.ndarray, list[dict]]:
     """Fit a difference of Gaussians (or a Gaussian) to the sRF of each channel jointly, with soft priors on the centers.
 
     Model per channel (pixel ``i`` at coordinate ``i``): ``amp * (G_c - w * G_s)`` with unit-peak Gaussians ``G``.
@@ -172,8 +199,10 @@ def fit_srfs(srfs: np.ndarray, kind: str = 'dog', center_prior_sd: float = 4., c
     The least-squares cost is the squared residual relative to the total sum of squares of all channels' sRFs (i.e. the
     fraction of variance unexplained, about the mean of zero) plus two soft penalties in the same units:
 
-    - center prior: ``center_prior_weight * (r / center_prior_sd) ** 2`` per channel, with ``r`` the distance of the
-      channel's center from the window center (the stimulus is centered on the recording field);
+    - center prior: ``center_prior_weight * (max(r - center_prior_radius, 0) / center_prior_sd) ** 2`` per channel, with
+      ``r`` the distance of the channel's center from the window center (the stimulus is centered on the recording
+      field), i.e. flat within ``center_prior_radius`` and a Gaussian fall-off beyond (``center_prior_radius = 0``: a
+      Gaussian prior centered on the window);
     - coupling: ``coupling_weight * d ** 2 / (s_i ** 2 + s_j ** 2)`` per pair of channels, with ``d`` the distance between
       their centers and ``s = sqrt(sx * sy)`` their center sigmas, i.e. separations are penalized relative to the size.
 
@@ -187,11 +216,12 @@ def fit_srfs(srfs: np.ndarray, kind: str = 'dog', center_prior_sd: float = 4., c
     Args:
         srfs: sRFs of shape ``(n_channels, ny, nx)``.
         kind: ``'dog'`` or ``'gauss'``.
-        center_prior_sd: SD of the center prior in pixels.
+        center_prior_sd: SD of the center prior (beyond ``center_prior_radius``) in pixels.
         center_prior_weight: Weight of the center prior (0: no prior).
         coupling_weight: Weight of the coupling between the channel centers (0: independent channels).
         surround_ratio: Bounds of the surround / center sigma ratio ``k``.
         sigma_init: Initial center sigmas (pixels) to start from.
+        center_prior_radius: Radius (pixels) around the window center within which the center prior is flat.
 
     Returns:
         tuple: ``(srf_fits, params)`` with the fits of shape ``(n_channels, ny, nx)`` and per channel a dict with
@@ -229,7 +259,8 @@ def fit_srfs(srfs: np.ndarray, kind: str = 'dog', center_prior_sd: float = 4., c
     def residuals(theta):
         ps = theta.reshape(n_ch, n_p)
         res = [(channel_model(p) - z[c]).ravel() for c, p in enumerate(ps)]
-        res.append(sqrt_wc * (ps[:, :2] - [xc, yc]).ravel() / center_prior_sd)
+        r = np.hypot(ps[:, 0] - xc, ps[:, 1] - yc)  # same cost as the (x, y) residuals for radius 0
+        res.append(sqrt_wc * np.maximum(r - center_prior_radius, 0.) / center_prior_sd)
         for i, j in pairs:
             res.append(sqrt_wk * (ps[i, :2] - ps[j, :2]) / np.sqrt(ps[i, 3] * ps[i, 4] + ps[j, 3] * ps[j, 4]))
         return np.concatenate(res)

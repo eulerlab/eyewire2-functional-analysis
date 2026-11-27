@@ -1,24 +1,40 @@
-"""Mouse-cam (MC) receptive fields of all 2P ROIs: group-lasso GLM penalty sweep with a ReLU output non-linearity.
+"""Mouse-cam (MC) receptive fields of all 2P ROIs, v2: ON and OFF filters at full stimulus resolution.
 
-Per ROI, a GLM ``y ~ relu(X w + b)`` on the separable B-spline basis (t x y x x x channel) of the MC movie is fitted with
-a group-lasso penalty (the green and UV weights of each spatio-temporal basis function form one group, so the penalty
-does not favor one channel; a plain lasso zeroes the weaker of the correlated channels, usually green) with FISTA for
-every penalty of ``ALPHAS`` (relative to the smallest penalty giving an all-zero RF, large to small, warm-started;
-``receptive_fields_glm.fit_group_lasso_path``, based on the GLM of RFEst (https://github.com/berenslab/RFEst) as
-extended in djimaging). All ROIs of a field are fitted jointly (up to
-``--batch-size``), which is much faster on a GPU than one by one and gives the same fits up to floating point noise:
+Per ROI, a GLM ``y ~ relu(X w + b)`` is fitted on the separable B-spline basis (t x y x x x input) of the MC movie, with
+a group-lasso penalty, for every penalty of ``ALPHAS`` (relative to the smallest penalty giving an all-zero RF, large to
+small, warm-started; ``receptive_fields_glm.fit_group_lasso_path``, based on the GLM of RFEst
+(https://github.com/berenslab/RFEst) as extended in djimaging). All ROIs of a field are fitted jointly (up to
+``--batch-size``), which is much faster on a GPU than one by one and gives the same fits up to floating point noise.
 
-- **Response**: positive gradient of ``mc_pp_trace`` at the movie frame times, divided by its train std for the fit.
-- **Train** on both training sequences (``train1`` + ``train2``, 2 x 54 clips), **no cross-validation**.
-- **Test** on the three repeats of the test sequence (``test1``-``test3``, 5 clips = 25 s each). Per penalty: correlation
-  and MSE between prediction and response per repeat (the first ``DUR_PAST_S`` of each repeat are skipped), and the
-  fraction of non-zero basis weights.
-- The penalty with the best mean test correlation is selected per ROI (i.e. selected on the test data, so the test
-  correlation of the selected penalty is optimistic). Its STRF is split per channel into sRF and tRF (SVD) and the sRFs
-  of both channels are fitted jointly with a DoG (``receptive_fields.fit_srfs``).
+Changes from v1 (``df_eyewire2_roi_level_mc_rf.parquet``, still used by the RF plots):
 
-The output is one row per ROI, written to the data-2p folder of the shared eyewire2-data (Hugging Face) folder and
-documented in ``df_eyewire2_roi_level_mc_rf.md`` (copied next to the parquet).
+- **ON / OFF inputs**: the model input is the rectified temporal derivative of the movie
+  (``receptive_fields.onoff_stim``): per pixel and channel, brightening (ON) and darkening (OFF), so there are four
+  inputs (green ON, UV ON, green OFF, UV OFF) and four filters. A linear cell has opposite ON and OFF filters, an ON-OFF
+  cell filters of the same sign, which a single linear filter cannot express. A group is the (green, UV) pair of one
+  spatio-temporal basis function of one polarity, so ON and OFF filters are selected independently and the penalty
+  does not favor one color channel.
+- **Full resolution**: no spatial binning (56 x 56 pixels of 12.5 um) and ``DF_S = 28`` spatial B-splines per axis
+  (knot spacing ~28 um; v1: 28 x 28 pixels, 14 B-splines, ~61 um). The smallest representable 2-sigma RF center is
+  ~70 um in diameter (v1: ~155 um).
+- **Penalty selection on a validation set**: ``VAL_EVERY``-th training clip of each training sequence is held out; the
+  path is fitted on the other training clips, the penalty with the best validation correlation is selected and the
+  model is refitted at that penalty on all training clips (warm-started). The test sequence is not used for any
+  choice, so the test correlation is an unbiased estimate (v1 selected the penalty on the test data).
+- **Response reliability**: correlation between the test repeats and the test correlation normalized by it.
+- **DoG center prior**: flat within ``CENTER_PRIOR_RADIUS_UM`` of the window center (= field center), Gaussian fall-off
+  (SD ``CENTER_PRIOR_SD_UM``) beyond (v1: Gaussian with SD 100 um centered on the window).
+
+Response: positive gradient of ``mc_pp_trace`` at the movie frame times, divided by its train std for the fit. Each
+filter's STRF is split into sRF and tRF (SVD); the sRFs of the green and UV filter of each polarity are fitted jointly
+with a DoG (``receptive_fields.fit_srfs``).
+
+The output is one row per ROI, written to the data-2p folder of the shared eyewire2-data (Hugging Face) folder as
+``df_eyewire2_roi_level_mc_rf_v2.parquet`` and documented in ``df_eyewire2_roi_level_mc_rf_v2.md`` (copied next to
+the parquet).
+
+Memory: the design matrix has 15 x 28 x 28 x 4 = 47,040 features. All frames: ~3.5 GB (host); training frames:
+~3 GB (device, one copy at a time). Lower ``--batch-size`` if the GPU runs out of memory.
 
 Usage (one job per field, then merge)::
 
@@ -26,7 +42,7 @@ Usage (one job per field, then merge)::
     python fit_mc_rfs.py --merge             # write the parquet once all fields are done
 
 ``plot_mc_rfs.py`` plots example RFs and summaries for QC. Without ``--field`` and ``--merge``, all fields are fitted
-and then merged.
+and then merged. ``--max-rois``, ``--roi-ids`` and ``--num-iters`` are for quick tests (they change the settings key, i.e. the cache).
 """
 import argparse
 import os
@@ -39,6 +55,9 @@ parser.add_argument('--out-dir', default=None, help='Output folder (default: the
 parser.add_argument('--n-cpus', type=int, default=None, help='Limit the number of CPU threads.')
 parser.add_argument('--batch-size', type=int, default=128,
                     help='Max. number of ROIs of a field fitted jointly (lower it if the GPU runs out of memory).')
+parser.add_argument('--max-rois', type=int, default=None, help='Only fit the first N ROIs per field (for tests).')
+parser.add_argument('--roi-ids', default=None, help='Only fit these ROI ids, comma-separated (for tests).')
+parser.add_argument('--num-iters', type=int, default=5000, help='Max. FISTA iterations per penalty (5000).')
 args = parser.parse_args()
 
 if args.n_cpus:
@@ -63,43 +82,54 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_2P = args.data_2p or data_loader.DATA_2P
 MC_ARRAY_DIR = os.path.join(DATA_2P, 'stimuli', 'mouse_cam_movies', 'mc_arrays')
 OUT_DIR = args.out_dir or DATA_2P  # next to the ROI tables, where data_loader.load_df_mc_rfs reads it
-CACHE_DIR = os.path.join(HERE, 'results', 'cache')
-OUT_NAME = 'df_eyewire2_roi_level_mc_rf'
+CACHE_DIR = os.path.join(HERE, 'results', 'cache_v2')
+OUT_NAME = data_loader.MC_RF_V2_FILE.removesuffix('.parquet')
 KEY_COLS = ['experimenter', 'date', 'exp_num', 'field', 'roi_id']
 
-# Stimulus / basis
-BIN_XY = 2
+# Stimulus: ON / OFF inputs (all ON channels, then all OFF channels; see rf.onoff_stim)
+BIN_XY = 1
 PIXEL_SIZE_UM = mc.MC_PIXEL_SIZE_UM * BIN_XY
+SMOOTH_SD_FRAMES = 1.  # Gaussian smoothing in time before the derivative (33 ms), so frame noise is not rectified
+POLARITIES = ('on', 'off')
+FILTERS = tuple(f'{ch}_{pol}' for pol in POLARITIES for ch in mc.MC_CHANNELS)  # order of the input channels
 DT_FRAME = 1. / mc.MC_FRAME_RATE_HZ
 DUR_PAST_S, DUR_FUTURE_S = 1.2, 0.3
+DF_T, DF_S = 15, 28
+
+# Data split: validation = every VAL_EVERY-th clip of each training sequence (5 + 5 clips), test = the test repeats
 TRAIN_BLOCKS = ('train1', 'train2')
 TEST_BLOCKS = ('test1', 'test2', 'test3')
-DF_T, DF_S = 15, 14
-# Group-lasso path: penalties relative to alpha_max, large to small; groups = the channels of one spatio-temporal basis
-# function (channel is the last feature axis of rf.compute_basis_features), so green and UV are kept or zeroed together.
-# Compared on GCL0 with a plain lasso (FISTA), the lasso with Adam (as RFEst) and elastic nets: same test cc as the
-# lasso, but the lasso zeroes the weaker of the correlated channels (green) and its green/UV ratio depends strongly on
-# the penalty. FISTA (Jacobi preconditioning, 5000 iterations; gtol is rarely reached) converges to a lower cost than
-# Adam; weaker penalties than 1e-3 are rarely best, have chance-level test cc and are slow to converge.
+VAL_EVERY = 10
+
+# Group-lasso path: penalties relative to alpha_max, large to small; groups = the (green, UV) pair of one
+# spatio-temporal basis function of one polarity (the input channel is the last feature axis)
 ALPHAS = np.logspace(-3, 0, 7)
-FIT_KW = dict(num_iters=5000, gtol=1e-3, tolerance=3, precondition='jacobi', eps_mean=1e-3,
-              group_size=len(mc.MC_CHANNELS))
-# sRF fit: DoG per channel, soft prior pulling the centers towards the window center (= field center), soft penalty on
-# the green-UV center distance relative to the center sizes
+GROUP_SIZE = len(mc.MC_CHANNELS)
+PRECONDITION = 'jacobi'
+EPS_MEAN = 1e-3
+FISTA_KW = dict(num_iters=args.num_iters, gtol=1e-3, tolerance=3)
+
+# sRF fit: DoG per channel, green and UV of one polarity jointly; center prior flat within CENTER_PRIOR_RADIUS_UM of
+# the window center (= field center) with a Gaussian fall-off beyond; soft penalty on the green-UV center distance
 SRF_FIT_KIND = 'dog'
-CENTER_PRIOR_SD_UM = 100.
+CENTER_PRIOR_RADIUS_UM, CENTER_PRIOR_SD_UM = 100., 50.
 CENTER_PRIOR_WEIGHT, COUPLING_WEIGHT = 0.05, 0.05
+SIGMA_INIT_UM = (25., 60.)
 DOG_PARAMS = ('amp', 'polarity', 'x0', 'y0', 'sx', 'sy', 'theta', 'r2', 'amp_s', 'sx_s', 'sy_s', 'surround_ratio',
               'surround_rel_amp')
 
-# 'group' and 1e-2 (the former solver name and non-zero threshold of the Adam solver) keep the key, i.e. the cache, of
-# the fits made before the other solvers were removed
 SETTINGS_KEY = hashlib.md5(repr((
-    BIN_XY, DUR_PAST_S, DUR_FUTURE_S, TRAIN_BLOCKS, TEST_BLOCKS, DF_T, DF_S, list(ALPHAS), 'group',
-    sorted(FIT_KW.items()), 1e-2, SRF_FIT_KIND, CENTER_PRIOR_SD_UM, CENTER_PRIOR_WEIGHT, COUPLING_WEIGHT, 'v2')).encode()).hexdigest()[:8]
+    BIN_XY, SMOOTH_SD_FRAMES, DUR_PAST_S, DUR_FUTURE_S, TRAIN_BLOCKS, TEST_BLOCKS, VAL_EVERY, DF_T, DF_S,
+    list(ALPHAS), GROUP_SIZE, PRECONDITION, EPS_MEAN, sorted(FISTA_KW.items()), SRF_FIT_KIND, CENTER_PRIOR_RADIUS_UM,
+    CENTER_PRIOR_SD_UM, CENTER_PRIOR_WEIGHT, COUPLING_WEIGHT, SIGMA_INIT_UM, args.max_rois, 'v2')).encode()).hexdigest()[:8]
 
 blocks = mc.get_frame_blocks()
-train_idxs = np.where(np.isin(blocks, TRAIN_BLOCKS))[0]
+clips = np.repeat(np.arange(mc.MC_N_CLIPS), mc.MC_N_FRAMES_PER_CLIP)
+val_clips = [c for b in TRAIN_BLOCKS for c in range(*mc.MC_BLOCKS[b])
+             if (c - mc.MC_BLOCKS[b][0]) % VAL_EVERY == VAL_EVERY // 2]
+train_idxs = np.where(np.isin(blocks, TRAIN_BLOCKS))[0]  # all training frames (refit)
+val_idxs = train_idxs[np.isin(clips[train_idxs], val_clips)]
+fit_idxs = train_idxs[~np.isin(clips[train_idxs], val_clips)]  # training frames without validation (path)
 test_idxs = np.stack([np.where(blocks == b)[0] for b in TEST_BLOCKS])  # (3 repeats, n_frames_per_repeat)
 shifts, rf_time = rf.get_rf_shifts(DT_FRAME, DUR_PAST_S, DUR_FUTURE_S)
 n_eval_skip = int(np.sum(rf_time <= 0))  # the prediction needs the stimulus history
@@ -121,88 +151,153 @@ def colwise_cc(a, b):
         return np.sum(a * b, axis=0) / np.sqrt(np.sum(a ** 2, axis=0) * np.sum(b ** 2, axis=0))
 
 
+def repeat_reliability(resp):
+    """Mean correlation between all pairs of repeats ``resp`` ``(n_repeats, n_t)``."""
+    cc = np.corrcoef(resp)
+    return float(np.nanmean(cc[np.triu_indices(len(resp), 1)]))
+
+
 def describe_strf(strf):
-    """sRF / tRF per channel (SVD) and a joint DoG fit of the sRFs. sRF, tRF and the DoG amplitudes are flipped such
-    that the fitted center is positive, i.e. the tRF carries the polarity of the center."""
-    split = [rf.split_strf(strf[..., i]) for i in range(len(mc.MC_CHANNELS))]
-    _, params = rf.fit_srfs(np.stack([s[0] for s in split]), kind=SRF_FIT_KIND,
-                            center_prior_sd=CENTER_PRIOR_SD_UM / PIXEL_SIZE_UM,
-                            center_prior_weight=CENTER_PRIOR_WEIGHT, coupling_weight=COUPLING_WEIGHT)
+    """sRF / tRF per filter (SVD), a DoG fit of the green and UV sRFs of each polarity, and the linear fraction per
+    color channel. sRF, tRF and the DoG amplitudes are flipped such that the fitted center is positive, i.e. the tRF
+    carries the polarity of the center. Filters that are all zero (removed by the penalty) get NaNs."""
+    split = {f: rf.split_strf(strf[..., i]) for i, f in enumerate(FILTERS)}
+    nan_params = {k: np.nan for k in DOG_PARAMS}
     out = {}
-    for i, ch in enumerate(mc.MC_CHANNELS):
-        sign = -1. if params[i]['polarity'] == -1 else 1.
-        p = dict(params[i], amp=sign * params[i]['amp'], amp_s=sign * params[i]['amp_s'])
-        out.update({f'mc_rf_{ch}_srf': sign * split[i][0], f'mc_rf_{ch}_trf': sign * split[i][1],
-                    f'mc_rf_{ch}_svd_ev': split[i][2], **{f'mc_rf_{ch}_dog_{k}': float(p[k]) for k in DOG_PARAMS}})
+    for pol in POLARITIES:
+        fs = [f'{ch}_{pol}' for ch in mc.MC_CHANNELS]
+        valid = [f for f in fs if np.all(np.isfinite(split[f][0]))]
+        params = {f: nan_params for f in fs}
+        if valid:
+            _, ps = rf.fit_srfs(np.stack([split[f][0] for f in valid]), kind=SRF_FIT_KIND,
+                                center_prior_sd=CENTER_PRIOR_SD_UM / PIXEL_SIZE_UM,
+                                center_prior_radius=CENTER_PRIOR_RADIUS_UM / PIXEL_SIZE_UM,
+                                center_prior_weight=CENTER_PRIOR_WEIGHT, coupling_weight=COUPLING_WEIGHT,
+                                sigma_init=tuple(s / PIXEL_SIZE_UM for s in SIGMA_INIT_UM))
+            params.update(zip(valid, ps))
+        for f in fs:
+            p = params[f]
+            sign = -1. if p['polarity'] == -1 else 1.
+            p = dict(p, amp=sign * p['amp'], amp_s=sign * p['amp_s'])
+            out.update({f'mc_rf_{f}_srf': sign * split[f][0], f'mc_rf_{f}_trf': sign * split[f][1],
+                        f'mc_rf_{f}_svd_ev': split[f][2], **{f'mc_rf_{f}_dog_{k}': float(p[k]) for k in DOG_PARAMS}})
+    for ch in mc.MC_CHANNELS:  # 1: linear (ON = -OFF), 0.5: one polarity only, 0: symmetric ON-OFF (ON = OFF)
+        k_on, k_off = strf[..., FILTERS.index(f'{ch}_on')], strf[..., FILTERS.index(f'{ch}_off')]
+        lin, sym = np.sum((k_on - k_off) ** 2), np.sum((k_on + k_off) ** 2)
+        out[f'mc_rf_{ch}_lin_frac'] = float(lin / (lin + sym)) if lin + sym > 0 else np.nan
     return out
 
 
-def fit_rois(rows, x_train, feats, bases):
-    """Group-lasso paths of several ROIs of one field (fitted jointly on the GPU, every fit is the same as fitting the
-    ROIs one by one), their test scores and the RF of the best penalty. Returns a list of (row dict, cache extras) per
-    ROI."""
-    responses = [get_response(row) for row in rows]
-    y_train = np.stack([r[train_idxs] for r in responses], axis=1).astype(np.float64)  # (n_train, n_rois)
-    y_std = y_train.std(axis=0)
-    weights, intercepts, infos = glm.fit_group_lasso_path(x_train, y_train / y_std, ALPHAS, **FIT_KW)
-    return [evaluate_roi(responses[r], weights[r], intercepts[r], y_std[r], infos[r], feats, bases)
-            for r in range(len(rows))]
+def fit_paths(batch, x_fit):
+    """Group-lasso paths on the training frames without the validation clips."""
+    y = np.stack([r['response'][fit_idxs] for r in batch], axis=1).astype(np.float64)
+    y_std = np.array([r['y_std'] for r in batch])
+    weights, intercepts, infos = glm.fit_group_lasso_path(
+        x_fit, y / y_std, ALPHAS, group_size=GROUP_SIZE, precondition=PRECONDITION, eps_mean=EPS_MEAN, **FISTA_KW)
+    for r, item in enumerate(batch):
+        item.update(path_weights=weights[r], path_intercepts=intercepts[r],
+                    path_infos=sorted(infos[r], key=lambda d: d['alpha_idx']))
 
 
-def evaluate_roi(response, weights, intercepts, y_std, infos, feats, bases):
-    """Test scores and the RF of the best penalty of one ROI. Returns (row dict, cache extras)."""
-    infos = sorted(infos, key=lambda d: d['alpha_idx'])
+def select_and_refit(batch, x_train, feats):
+    """Penalty with the best validation correlation per ROI, refitted on all training frames."""
+    for item in batch:
+        pred = glm.predict(feats[val_idxs], item['path_weights'], item['path_intercepts']) * item['y_std']
+        cc = colwise_cc(pred, item['response'][val_idxs][:, None])  # (n_alphas,), NaN if the prediction is constant
+        item['val_cc'] = cc
+        item['best'] = int(np.nanargmax(cc)) if np.any(np.isfinite(cc)) else -1
+    best = np.array([max(item['best'], 0) for item in batch])
+    y = np.stack([item['response'][train_idxs] for item in batch], axis=1).astype(np.float64)
+    y_std = np.array([item['y_std'] for item in batch])
+    w0 = np.stack([item['path_weights'][b] for item, b in zip(batch, best)])
+    b0 = np.array([item['path_intercepts'][b] for item, b in zip(batch, best)])
+    weights, intercepts, infos = glm.refit(x_train, y / y_std, w0, b0, ALPHAS[best], group_size=GROUP_SIZE,
+                                           precondition=PRECONDITION, **FISTA_KW)
+    for r, item in enumerate(batch):
+        item.update(weights=weights[r], intercept=intercepts[r], refit_info=infos[r])
 
-    resp = np.stack([response[idxs] for idxs in test_idxs])[:, n_eval_skip:]  # (3, n_t)
-    pred = np.stack([glm.predict(feats[idxs], weights, intercepts) for idxs in test_idxs]) * y_std  # (3, n_t, n_a)
-    pred = pred[:, n_eval_skip:].transpose(2, 0, 1)  # (n_a, 3, n_t)
-    cc = np.stack([colwise_cc(p.T, resp.T) for p in pred])  # (n_a, 3), NaN if the prediction is constant
-    mse = np.mean((pred - resp[None]) ** 2, axis=2)  # (n_a, 3)
-    frac_nonzero = np.mean(weights != 0, axis=1)  # FISTA gives exact zeros
 
-    cc_mean = np.array([np.nanmean(c) if np.any(np.isfinite(c)) else np.nan for c in cc])  # over repeats
-    best = int(np.nanargmax(cc_mean)) if np.any(np.isfinite(cc_mean)) else -1
-    strf = rf.basis_to_strf(weights[[max(best, 0)]] * y_std, *bases)[0]
-    if best < 0:
+def evaluate(item, feats, bases):
+    """Test scores and the RF of the refitted model of one ROI. Returns (row dict, cache extras)."""
+    best, y_std = item['best'], item['y_std']
+    resp = np.stack([item['response'][idxs] for idxs in test_idxs])[:, n_eval_skip:]  # (3, n_t)
+    pred = np.stack([glm.predict(feats[idxs], item['weights'][None], np.atleast_1d(item['intercept']))[:, 0]
+                     for idxs in test_idxs])[:, n_eval_skip:] * y_std  # (3, n_t)
+    cc = colwise_cc(pred.T, resp.T)  # per repeat
+    valid = best >= 0 and np.any(np.isfinite(cc))
+    cc_mean = float(np.nanmean(cc)) if valid else np.nan
+    reliability = repeat_reliability(resp)
+    strf = rf.basis_to_strf(item['weights'][None] * y_std, *bases)[0]
+    if not valid:
         strf = np.full_like(strf, np.nan)
-
+    infos = item['path_infos']
     out = dict(
-        mc_rf_alphas=ALPHAS.copy(), mc_rf_cc=cc_mean, mc_rf_mse=mse.mean(axis=1), mc_rf_cc_repeats=cc,
-        mc_rf_mse_repeats=mse, mc_rf_frac_nonzero=frac_nonzero,
+        mc_rf_alphas=ALPHAS.copy(), mc_rf_val_cc=item['val_cc'],
+        mc_rf_frac_nonzero=np.mean(item['path_weights'] != 0, axis=1),  # FISTA gives exact zeros
         mc_rf_n_iter=np.array([d['n_iter'] for d in infos]),
         mc_rf_converged=np.array([d['stop'] != 'maxiter_stop' for d in infos]),
         mc_rf_opt_res=np.array([d.get('res', np.nan) for d in infos]),
         mc_rf_best_alpha_idx=best, mc_rf_best_alpha=ALPHAS[best] if best >= 0 else np.nan,
-        mc_rf_best_cc=cc_mean[best] if best >= 0 else np.nan, mc_rf_best_mse=mse[best].mean() if best >= 0 else np.nan,
+        mc_rf_best_val_cc=item['val_cc'][best] if best >= 0 else np.nan,
+        mc_rf_refit_n_iter=item['refit_info']['n_iter'],
+        mc_rf_refit_converged=item['refit_info']['stop'] != 'maxiter_stop',
+        mc_rf_refit_frac_nonzero=float(np.mean(item['weights'] != 0)),
+        mc_rf_test_cc=cc_mean, mc_rf_test_cc_repeats=cc,
+        mc_rf_test_mse=float(np.mean((pred - resp) ** 2)) if valid else np.nan,
+        mc_test_reliability=reliability,
+        mc_rf_test_cc_norm=cc_mean / np.sqrt(reliability) if valid and reliability > 0 else np.nan,
         mc_rf_trf_t0=float(rf_time[0]), mc_rf_trf_dt=DT_FRAME, mc_rf_pixel_size_um=PIXEL_SIZE_UM,
         **describe_strf(strf))
-    extras = dict(weights=weights, intercepts=intercepts, y_std=y_std, infos=infos)
+    extras = dict(weights=item['weights'], intercept=item['intercept'], y_std=y_std,
+                  path_weights=item['path_weights'], path_intercepts=item['path_intercepts'], path_infos=infos,
+                  refit_info=item['refit_info'])
     return out, extras
 
 
 def fit_field(df_field):
+    if args.roi_ids:
+        df_field = df_field[df_field.roi_id.isin([int(r) for r in args.roi_ids.split(',')])]
+    if args.max_rois:
+        df_field = df_field.iloc[:args.max_rois]
     todo = [row for _, row in df_field.iterrows() if not os.path.exists(cache_path(row))]
     print(f'{df_field.field.iloc[0]}: {len(df_field) - len(todo)}/{len(df_field)} ROIs cached', flush=True)
     if not todo:
         return
-    stim = rf.standardize_stim(mc.load_mc_movie(df_field.mc.iloc[0], MC_ARRAY_DIR, bin_xy=BIN_XY))
+    t0 = time.time()
+    stim = rf.onoff_stim(mc.load_mc_movie(df_field.mc.iloc[0], MC_ARRAY_DIR, bin_xy=BIN_XY), SMOOTH_SD_FRAMES)
     bases = (rf.bspline_basis(shifts.size, DF_T), rf.bspline_basis(stim.shape[1], DF_S),
              rf.bspline_basis(stim.shape[2], DF_S))
     feats = rf.compute_basis_features(stim, shifts, *bases)  # (n_frames, n_features) float32
-    x_train = glm.to_device(feats[train_idxs])  # transferred once per field
-    os.makedirs(os.path.join(CACHE_DIR, SETTINGS_KEY), exist_ok=True)
-    for i0 in range(0, len(todo), args.batch_size):
-        batch = todo[i0:i0 + args.batch_size]
+    del stim
+    print(f'  features {feats.shape} ({feats.nbytes / 1e9:.1f} GB) in {time.time() - t0:.0f} s', flush=True)
+
+    items = []
+    for row in todo:
+        response = get_response(row)
+        items.append(dict(row=row, response=response, y_std=float(response[train_idxs].std())))
+    batches = [items[i:i + args.batch_size] for i in range(0, len(items), args.batch_size)]
+
+    x = glm.to_device(feats[fit_idxs])  # one design matrix on the device at a time
+    for batch in batches:
         t0 = time.time()
-        results = fit_rois(batch, x_train, feats, bases)
-        for i, (row, (out, extras)) in enumerate(zip(batch, results)):
-            path = cache_path(row)
+        fit_paths(batch, x)
+        print(f'  paths of {len(batch)} ROIs in {time.time() - t0:.0f} s', flush=True)
+    del x
+    x = glm.to_device(feats[train_idxs])
+    os.makedirs(os.path.join(CACHE_DIR, SETTINGS_KEY), exist_ok=True)
+    for batch in batches:
+        t0 = time.time()
+        select_and_refit(batch, x, feats)
+        for item in batch:
+            out, extras = evaluate(item, feats, bases)
+            path = cache_path(item['row'])
             with open(path + '.tmp', 'wb') as f:
-                pickle.dump(dict(row=out, **extras), f)
+                pickle.dump(dict(key=dict(item['row'][KEY_COLS]), row=out, **extras), f)
             os.replace(path + '.tmp', path)
-            print(f'  ROI {row.roi_id} ({i0 + i + 1}/{len(todo)}): best cc {out["mc_rf_best_cc"]:.3f} '
-                  f'(alpha idx {out["mc_rf_best_alpha_idx"]})', flush=True)
-        print(f'  {len(batch)} ROIs in {time.time() - t0:.0f} s', flush=True)
+            print(f'  ROI {item["row"].roi_id}: alpha idx {out["mc_rf_best_alpha_idx"]}, val cc '
+                  f'{out["mc_rf_best_val_cc"]:.3f}, test cc {out["mc_rf_test_cc"]:.3f} '
+                  f'(reliability {out["mc_test_reliability"]:.2f})', flush=True)
+        print(f'  refit + evaluation of {len(batch)} ROIs in {time.time() - t0:.0f} s', flush=True)
 
 
 def merge(df_rois):
@@ -217,13 +312,14 @@ def merge(df_rois):
     os.makedirs(OUT_DIR, exist_ok=True)
     out_path = os.path.join(OUT_DIR, f'{OUT_NAME}.parquet')
     io.serialize_numpy_arrays(df).to_parquet(out_path, engine='fastparquet', index=False)
-    shutil.copy(os.path.join(HERE, 'df_eyewire2_roi_level_mc_rf.md'), os.path.join(OUT_DIR, f'{OUT_NAME}.md'))
+    shutil.copy(os.path.join(HERE, f'{OUT_NAME}.md'), os.path.join(OUT_DIR, f'{OUT_NAME}.md'))
     print(f'Wrote {out_path}: {df.shape[0]} ROIs x {df.shape[1]} columns')
 
 
 if __name__ == '__main__':
     df_rois = data_loader.load_df_rois(DATA_2P).reset_index(drop=True)
-    print(f'Settings key {SETTINGS_KEY}, {len(df_rois)} ROIs', flush=True)
+    print(f'Settings key {SETTINGS_KEY}, {len(df_rois)} ROIs; {len(fit_idxs)} fit, {len(val_idxs)} validation, '
+          f'{len(train_idxs)} train (refit), {test_idxs.size} test frames', flush=True)
     if not args.merge:
         fields = args.field or list(df_rois.field.unique())
         for field in fields:

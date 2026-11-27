@@ -94,22 +94,26 @@ def load_df_fields(data_folder: str | Path = DATA_2P) -> pd.DataFrame:
     return df_fields
 
 
-MC_RF_FILE = 'df_eyewire2_roi_level_mc_rf.parquet'
+MC_RF_FILE = 'df_eyewire2_roi_level_mc_rf.parquet'  # v1: linear green / UV RFs, binned stimulus
+MC_RF_V2_FILE = 'df_eyewire2_roi_level_mc_rf_v2.parquet'  # v2: ON / OFF RFs, full resolution
 
 
-def load_df_mc_rfs(data_folder: str | Path = DATA_2P) -> pd.DataFrame:
-    """Load the mouse-cam receptive fields (one row per ROI, see ``df_eyewire2_roi_level_mc_rf.md``).
+def load_df_mc_rfs(data_folder: str | Path = DATA_2P, file: str = MC_RF_FILE) -> pd.DataFrame:
+    """Load the mouse-cam receptive fields (one row per ROI, see the ``.md`` file next to the parquet).
 
-    Produced by ``scripts/preprocessing/mc_rfs/fit_mc_rfs.py``, which writes it to ``DATA_2P``. Join to
-    ``load_df_rois()`` on ``experimenter, date, exp_num, field, roi_id``.
+    Produced by ``scripts/preprocessing/mc_rfs/fit_mc_rfs.py``, which writes it to ``DATA_2P``: ``MC_RF_V2_FILE``
+    (ON / OFF filters, ``mc_rf_{green,uv}_{on,off}_*`` columns); ``MC_RF_FILE`` is the earlier version (one linear
+    filter, ``mc_rf_{green,uv}_*`` columns) that the RF plots still use. Join to ``load_df_rois()`` on
+    ``experimenter, date, exp_num, field, roi_id``.
 
     Args:
-        data_folder: Folder containing ``df_eyewire2_roi_level_mc_rf.parquet``.
+        data_folder: Folder containing the parquet.
+        file: ``MC_RF_FILE`` or ``MC_RF_V2_FILE``.
 
     Returns:
         pandas.DataFrame: ROI-level DataFrame with the ``mc_rf_*`` columns.
     """
-    return load_parquet_df(os.path.join(data_folder, MC_RF_FILE))
+    return load_parquet_df(os.path.join(data_folder, file))
 
 
 def load_df_outline(data_folder: str | Path = DATA_2P) -> pd.DataFrame:

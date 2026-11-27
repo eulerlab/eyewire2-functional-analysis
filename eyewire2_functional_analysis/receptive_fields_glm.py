@@ -72,7 +72,8 @@ def compute_beta_max(x, y, group_size):
     """``beta_max = 2 max_g ||X_g'(y - mean(y))||_2 / n`` per response: the smallest penalty that gives all-zero
     weights for the linear model (only approximate with the ReLU). ``y``: ``(n_samples, n_responses)``."""
     x = to_device(x)
-    xty = (x - x.mean(axis=0)).T @ (y - y.mean(axis=0))
+    # X'(y - mean(y)) = (X - mean(X))'(y - mean(y)): no centered copy of X (as large as X) is needed
+    xty = x.T @ jnp.asarray(y - y.mean(axis=0), _DTYPE)
     return 2 * np.asarray(jnp.max(_group_norm(xty, group_size), axis=0), np.float64) / x.shape[0]
 
 
@@ -268,6 +269,34 @@ def fit_group_lasso_path(x, y, alphas_rel, group_size, eps_mean=1e-3, preconditi
     if single:
         return weights[0], intercepts[0], infos[0]
     return weights, intercepts, infos
+
+
+def refit(x, y, w0, b0, alpha_rel, group_size, precondition='jacobi', step_scale=1., **kwargs):
+    """Fit each response once at its own penalty ``alpha_rel`` (relative to its ``beta_max`` on ``(x, y)``), starting
+    from ``(w0, b0)``, e.g. the model selected on a validation set refitted on all training data.
+
+    Args:
+        x: Design matrix ``(n_samples, n_features)``.
+        y: Responses ``(n_samples, n_responses)``, scaled but not centered (see ``fit_group_lasso_path``).
+        w0, b0: Initial weights ``(n_responses, n_features)`` and intercepts ``(n_responses,)``.
+        alpha_rel: Penalty per response ``(n_responses,)``, relative to ``beta_max``.
+        group_size: Number of consecutive features per group.
+        **kwargs: Passed to ``fit_fista``.
+
+    Returns:
+        tuple: weights ``(n_responses, n_features)``, intercepts ``(n_responses,)`` and one info dict per response (see
+        ``fit_fista``, plus ``time_s``).
+    """
+    x = to_device(x)
+    y = np.asarray(y).reshape(np.shape(y)[0], -1)
+    beta_max = compute_beta_max(x, y, group_size)
+    step_w, step_b = fista_steps(x, precondition=precondition, step_scale=step_scale)
+    steps = (np.repeat(step_w.reshape(-1, group_size).min(axis=1), group_size), step_b)
+    t0 = time.time()
+    w, b, infos = fit_fista(x, y.astype(_DTYPE), np.asarray(w0, _DTYPE).T, np.asarray(b0, _DTYPE),
+                            np.asarray(alpha_rel) * beta_max, steps, beta_max, group_size, **kwargs)
+    dt = time.time() - t0
+    return np.asarray(w).T, np.asarray(b, float), [dict(info, time_s=dt) for info in infos]
 
 
 def predict(x, weights, intercepts):

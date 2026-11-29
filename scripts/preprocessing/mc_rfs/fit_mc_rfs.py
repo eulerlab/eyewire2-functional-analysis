@@ -34,7 +34,10 @@ The output is one row per ROI, written to the data-2p folder of the shared eyewi
 the parquet).
 
 Memory: the design matrix has 15 x 28 x 28 x 4 = 47,040 features. All frames: ~3.5 GB (host); training frames:
-~3 GB (device, one copy at a time). Lower ``--batch-size`` if the GPU runs out of memory.
+~3 GB (device). Only one design matrix is on the device: the path fits use it with the validation rows masked out, the
+refit all its rows. GEMM autotuning may briefly need a copy of it (another ~3 GB). Lower ``--batch-size`` if the GPU
+still runs out of memory. The paths are cached per ROI until the refit is done, so re-running after a crash in the
+refit does not fit them again.
 
 Usage (one job per field, then merge)::
 
@@ -70,7 +73,6 @@ if args.n_cpus:
 # nearly full; the default heuristics are fine for these matmuls.
 os.environ['XLA_FLAGS'] = os.environ.get('XLA_FLAGS', '') + ' --xla_gpu_autotune_level=0'
 
-import gc  # noqa: E402
 import hashlib  # noqa: E402
 import pickle  # noqa: E402
 import shutil  # noqa: E402
@@ -135,6 +137,7 @@ val_clips = [c for b in TRAIN_BLOCKS for c in range(*mc.MC_BLOCKS[b])
 train_idxs = np.where(np.isin(blocks, TRAIN_BLOCKS))[0]  # all training frames (refit)
 val_idxs = train_idxs[np.isin(clips[train_idxs], val_clips)]
 fit_idxs = train_idxs[~np.isin(clips[train_idxs], val_clips)]  # training frames without validation (path)
+fit_rows = np.isin(train_idxs, fit_idxs)  # the fit frames as rows of the training design matrix
 test_idxs = np.stack([np.where(blocks == b)[0] for b in TEST_BLOCKS])  # (3 repeats, n_frames_per_repeat)
 shifts, rf_time = rf.get_rf_shifts(DT_FRAME, DUR_PAST_S, DUR_FUTURE_S)
 n_eval_skip = int(np.sum(rf_time <= 0))  # the prediction needs the stimulus history
@@ -142,6 +145,21 @@ n_eval_skip = int(np.sum(rf_time <= 0))  # the prediction needs the stimulus his
 
 def cache_path(row):
     return os.path.join(CACHE_DIR, SETTINGS_KEY, f'{row.date}_{row.exp_num}_{row.field}_{row.roi_id}.pkl')
+
+
+def paths_cache_path(row):
+    """Group-lasso path of one ROI, kept until its final result is cached."""
+    return os.path.join(CACHE_DIR, SETTINGS_KEY, 'paths', os.path.basename(cache_path(row)))
+
+
+PATH_KEYS = ('path_weights', 'path_intercepts', 'path_infos')
+
+
+def write_pickle(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.tmp', 'wb') as f:
+        pickle.dump(obj, f)
+    os.replace(path + '.tmp', path)
 
 
 def get_response(row):
@@ -193,15 +211,17 @@ def describe_strf(strf):
     return out
 
 
-def fit_paths(batch, x_fit):
-    """Group-lasso paths on the training frames without the validation clips."""
-    y = np.stack([r['response'][fit_idxs] for r in batch], axis=1).astype(np.float64)
+def fit_paths(batch, x_train):
+    """Group-lasso paths on the training frames without the validation clips (rows ``fit_rows`` of ``x_train``)."""
+    y = np.stack([r['response'][train_idxs] for r in batch], axis=1).astype(np.float64)
     y_std = np.array([r['y_std'] for r in batch])
     weights, intercepts, infos = glm.fit_group_lasso_path(
-        x_fit, y / y_std, ALPHAS, group_size=GROUP_SIZE, precondition=PRECONDITION, eps_mean=EPS_MEAN, **FISTA_KW)
+        x_train, y / y_std, ALPHAS, group_size=GROUP_SIZE, precondition=PRECONDITION, eps_mean=EPS_MEAN,
+        rows=fit_rows, **FISTA_KW)
     for r, item in enumerate(batch):
         item.update(path_weights=weights[r], path_intercepts=intercepts[r],
                     path_infos=sorted(infos[r], key=lambda d: d['alpha_idx']))
+        write_pickle(paths_cache_path(item['row']), {k: item[k] for k in PATH_KEYS})
 
 
 def select_and_refit(batch, x_train, feats):
@@ -279,28 +299,32 @@ def fit_field(df_field):
     items = []
     for row in todo:
         response = get_response(row)
-        items.append(dict(row=row, response=response, y_std=float(response[train_idxs].std())))
-    batches = [items[i:i + args.batch_size] for i in range(0, len(items), args.batch_size)]
+        item = dict(row=row, response=response, y_std=float(response[train_idxs].std()))
+        if os.path.exists(paths_cache_path(row)):
+            with open(paths_cache_path(row), 'rb') as f:
+                item.update(pickle.load(f))
+        items.append(item)
+    n_cached = sum('path_weights' in item for item in items)
+    if n_cached:
+        print(f'  paths of {n_cached}/{len(items)} ROIs cached', flush=True)
 
-    x = glm.to_device(feats[fit_idxs])  # one design matrix on the device at a time
-    for batch in batches:
+    def to_batches(its):
+        return [its[i:i + args.batch_size] for i in range(0, len(its), args.batch_size)]
+
+    # one design matrix on the device for paths (validation rows masked out) and refit
+    x = glm.to_device(feats[train_idxs])
+    for batch in to_batches([item for item in items if 'path_weights' not in item]):
         t0 = time.time()
         fit_paths(batch, x)
         print(f'  paths of {len(batch)} ROIs in {time.time() - t0:.0f} s', flush=True)
-    x.delete()  # free the device buffer now (del alone can leave it alive while the GPU is nearly full)
-    del x
-    gc.collect()
-    x = glm.to_device(feats[train_idxs])
-    os.makedirs(os.path.join(CACHE_DIR, SETTINGS_KEY), exist_ok=True)
-    for batch in batches:
+    for batch in to_batches(items):
         t0 = time.time()
         select_and_refit(batch, x, feats)
         for item in batch:
             out, extras = evaluate(item, feats, bases)
-            path = cache_path(item['row'])
-            with open(path + '.tmp', 'wb') as f:
-                pickle.dump(dict(key=dict(item['row'][KEY_COLS]), row=out, **extras), f)
-            os.replace(path + '.tmp', path)
+            write_pickle(cache_path(item['row']), dict(key=dict(item['row'][KEY_COLS]), row=out, **extras))
+            if os.path.exists(paths_cache_path(item['row'])):
+                os.remove(paths_cache_path(item['row']))
             print(f'  ROI {item["row"].roi_id}: alpha idx {out["mc_rf_best_alpha_idx"]}, val cc '
                   f'{out["mc_rf_best_val_cc"]:.3f}, test cc {out["mc_rf_test_cc"]:.3f} '
                   f'(reliability {out["mc_test_reliability"]:.2f})', flush=True)

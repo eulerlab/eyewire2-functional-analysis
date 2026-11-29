@@ -46,6 +46,21 @@ def to_device(x):
     return jnp.asarray(x, _DTYPE)
 
 
+def _row_mask(rows, n):
+    """Boolean mask ``(n,)`` of the samples used for a fit (``rows``: boolean mask or indices; ``None``: all). Fitting
+    on a row mask of one design matrix on the device avoids a second (sliced) copy of it."""
+    if rows is None:
+        return np.ones(n, bool)
+    rows = np.asarray(rows)
+    if rows.dtype == bool:
+        if rows.shape != (n,):
+            raise ValueError(f'Row mask of shape {rows.shape} for {n} samples.')
+        return rows
+    mask = np.zeros(n, bool)
+    mask[rows] = True
+    return mask
+
+
 def _forwardpass(p, x):
     """``relu(X W + b)``: ``(n_samples, n_responses)``."""
     out = x @ p['stimulus'] + p['intercept']['stimulus'] + p['intercept']['global']
@@ -61,23 +76,40 @@ def _group_norm(w, group_size):
     return jnp.repeat(norms, group_size, axis=0)
 
 
-def _costs(p, x, y, beta, group_size):
-    """Per-response MSE plus group-lasso penalty ``beta * sum_g ||w_g||_2``."""
-    mse = jnp.mean((y - _forwardpass(p, x)) ** 2, axis=0)
+def _costs(p, x, y, beta, group_size, m):
+    """Per-response MSE (over the rows with ``m = 1``) plus group-lasso penalty ``beta * sum_g ||w_g||_2``."""
+    mse = jnp.sum(m[:, None] * (y - _forwardpass(p, x)) ** 2, axis=0) / jnp.sum(m)
     penalty = jnp.sum(_group_norm(p['stimulus'], group_size), axis=0) / group_size  # each group norm repeated
     return mse + beta * penalty
 
 
-def compute_beta_max(x, y, group_size):
+def compute_beta_max(x, y, group_size, rows=None):
     """``beta_max = 2 max_g ||X_g'(y - mean(y))||_2 / n`` per response: the smallest penalty that gives all-zero
-    weights for the linear model (only approximate with the ReLU). ``y``: ``(n_samples, n_responses)``."""
+    weights for the linear model (only approximate with the ReLU). ``y``: ``(n_samples, n_responses)``; only the
+    samples in ``rows`` (see ``_row_mask``) are used."""
     x = to_device(x)
-    # X'(y - mean(y)) = (X - mean(X))'(y - mean(y)): no centered copy of X (as large as X) is needed
-    xty = x.T @ jnp.asarray(y - y.mean(axis=0), _DTYPE)
-    return 2 * np.asarray(jnp.max(_group_norm(xty, group_size), axis=0), np.float64) / x.shape[0]
+    y = np.asarray(y)
+    mask = _row_mask(rows, x.shape[0])
+    # X'(y - mean(y)) = (X - mean(X))'(y - mean(y)): no centered copy of X (as large as X) is needed; rows outside the
+    # mask get a zero residual, so they do not contribute
+    yc = np.where(mask[:, None], y - y[mask].mean(axis=0), 0.)
+    xty = x.T @ jnp.asarray(yc, _DTYPE)
+    return 2 * np.asarray(jnp.max(_group_norm(xty, group_size), axis=0), np.float64) / mask.sum()
 
 
-def fista_steps(x, precondition='jacobi', step_scale=1., n_iter=100, margin=1.05, seed=0):
+def _feature_sq_mean(x, m):
+    """``mean(x_j^2)`` over the rows with ``m = 1``; compiled, so ``x ** 2`` (as large as ``x``) is not materialized."""
+    return _feature_sq_mean_jit(x, m)
+
+
+def _feature_sq_mean_impl(x, m):
+    return jnp.sum(m[:, None] * jnp.square(x), axis=0) / jnp.sum(m)
+
+
+_feature_sq_mean_jit = jit(_feature_sq_mean_impl) if jax is not None else None
+
+
+def fista_steps(x, precondition='jacobi', step_scale=1., n_iter=100, margin=1.05, seed=0, rows=None):
     """FISTA step sizes per weight ``(n_features,)`` and for the intercept: ``step_scale / (c d)``.
 
     ``d`` is the diagonal metric (``'none'``: all ones; ``'jacobi'``: the variances ``mean(x_j^2)`` of the features and
@@ -85,12 +117,16 @@ def fista_steps(x, precondition='jacobi', step_scale=1., n_iter=100, margin=1.05
     model) and ``c`` the Lipschitz constant of the MSE gradient of the linear model in that metric, ``c = 2 / n *
     lambda_max(D^-1/2 [X 1]' [X 1] D^-1/2)`` (power iteration, times ``margin`` since it under-estimates). ``c d``
     also bounds the curvature of the MSE of the ReLU model, whose Gauss-Newton matrix ``2 / n [X 1]' M [X 1]`` has
-    ``0 <= M <= I``. ``step_scale > 1`` is not guaranteed to converge.
+    ``0 <= M <= I``. ``step_scale > 1`` is not guaranteed to converge. Only the samples in ``rows`` (see
+    ``_row_mask``) are used.
     """
     x = to_device(x)
-    n, n_feat = x.shape
+    n_feat = x.shape[1]
+    mask = _row_mask(rows, x.shape[0])
+    n = int(mask.sum())
+    m = jnp.asarray(mask, _DTYPE)
     if precondition == 'jacobi':
-        d_w = jnp.mean(x ** 2, axis=0)
+        d_w = _feature_sq_mean(x, m)
         d_w = jnp.maximum(d_w, 1e-6 * jnp.max(d_w))
     elif precondition == 'none':
         d_w = jnp.ones(n_feat, _DTYPE)
@@ -99,13 +135,13 @@ def fista_steps(x, precondition='jacobi', step_scale=1., n_iter=100, margin=1.05
     s_w = 1. / jnp.sqrt(d_w)  # intercept: d_b = 1
 
     def body(_, v):
-        u = x @ (v[:-1] * s_w) + v[-1]
+        u = (x @ (v[:-1] * s_w) + v[-1]) * m
         v = jnp.concatenate([(x.T @ u) * s_w, u.sum()[None]])
         return v / jnp.linalg.norm(v)
 
     v = jnp.asarray(np.random.default_rng(seed).standard_normal(n_feat + 1), _DTYPE)
     v = lax.fori_loop(0, n_iter, body, v / jnp.linalg.norm(v))
-    u = x @ (v[:-1] * s_w) + v[-1]
+    u = (x @ (v[:-1] * s_w) + v[-1]) * m
     c = margin * 2. * float(u @ u) / n
     return np.asarray(step_scale / (c * d_w), np.float64), step_scale / c
 
@@ -133,10 +169,10 @@ def _get_fista_chunk_runner(num_iters, gtol, tolerance, min_iters, group_size):
 
     def body(data, s, i):
         x, y, beta, step_w, step_b = data['x'], data['y'], data['beta'], data['step_w'], data['step_b']
-        n = x.shape[0]
-        # gradient of the MSE at the extrapolated point z
+        n = jnp.sum(data['m'])
+        # gradient of the MSE at the extrapolated point z (rows outside the mask m have a zero residual)
         out = x @ s['zw'] + s['zb']
-        r = jnp.where(out > 0., out - y, 0.)
+        r = jnp.where((out > 0.) & (data['m'][:, None] > 0.), out - y, 0.)
         gw, gb = (2. / n) * (x.T @ r), (2. / n) * r.sum(axis=0)
         # proximal step: block soft-thresholding of the weights, the intercept is not penalized
         vw = s['zw'] - step_w * gw
@@ -168,7 +204,8 @@ def _get_fista_chunk_runner(num_iters, gtol, tolerance, min_iters, group_size):
     return run_chunk
 
 
-def fit_fista(x, y, w0, b0, beta, steps, g_scale, group_size, num_iters=5000, gtol=1e-4, tolerance=3, min_iters=10):
+def fit_fista(x, y, w0, b0, beta, steps, g_scale, group_size, num_iters=5000, gtol=1e-4, tolerance=3, min_iters=10,
+              rows=None):
     """Minimize the cost of each response with FISTA (accelerated proximal gradient with adaptive restart) from
     ``(w0, b0)``. Groups of weights are exactly zero where the penalty wins.
 
@@ -186,6 +223,8 @@ def fit_fista(x, y, w0, b0, beta, steps, g_scale, group_size, num_iters=5000, gt
             each group.
         g_scale: Gradient scale per response ``(n_responses,)``, e.g. ``beta_max``.
         group_size: Number of consecutive features per group.
+        rows: Samples used for the fit (boolean mask or indices, see ``_row_mask``; default: all). The other rows of
+            ``x`` and ``y`` are ignored, e.g. validation frames of one design matrix kept on the device.
 
     Returns:
         tuple: Weights, intercepts and a list of info dicts per response (``n_iter``, ``n_restart``, ``res`` = last
@@ -194,7 +233,7 @@ def fit_fista(x, y, w0, b0, beta, steps, g_scale, group_size, num_iters=5000, gt
     run_chunk = _get_fista_chunk_runner(num_iters, gtol, tolerance, min_iters, group_size)
     data = dict(x=x, y=jnp.asarray(y, _DTYPE), beta=jnp.asarray(beta, _DTYPE),
                 step_w=jnp.asarray(steps[0], _DTYPE)[:, None], step_b=jnp.asarray(steps[1], _DTYPE),
-                g_scale=jnp.asarray(g_scale, _DTYPE))
+                g_scale=jnp.asarray(g_scale, _DTYPE), m=jnp.asarray(_row_mask(rows, x.shape[0]), _DTYPE))
     w0, b0 = jnp.asarray(w0, _DTYPE), jnp.asarray(b0, _DTYPE)
     n_resp = data['y'].shape[1]
     s = dict(w=w0, b=b0, zw=w0, zb=b0, t=jnp.ones(n_resp, _DTYPE), n_small=jnp.zeros(n_resp, jnp.int32),
@@ -207,7 +246,7 @@ def fit_fista(x, y, w0, b0, beta, steps, g_scale, group_size, num_iters=5000, gt
             break
 
     p = dict(stimulus=s['w'], intercept=dict(stimulus=jnp.zeros_like(s['b']), **{'global': s['b']}))
-    costs = np.asarray(_costs(p, x, data['y'], data['beta'], group_size))
+    costs = np.asarray(_costs(p, x, data['y'], data['beta'], group_size, data['m']))
     active, n_iter, n_restart, res = (np.asarray(s[k]) for k in ('active', 'n_iter', 'n_restart', 'res'))
     infos = [dict(n_iter=int(n_iter[r]), n_restart=int(n_restart[r]), res=float(res[r]), cost=float(costs[r]),
                   stop='maxiter_stop' if active[r] else 'train_stop') for r in range(n_resp)]
@@ -215,7 +254,7 @@ def fit_fista(x, y, w0, b0, beta, steps, g_scale, group_size, num_iters=5000, gt
 
 
 def fit_group_lasso_path(x, y, alphas_rel, group_size, eps_mean=1e-3, precondition='jacobi', step_scale=1.,
-                         **kwargs):
+                         rows=None, **kwargs):
     """Group-lasso GLM ``y ~ relu(X w + b)`` for all penalties ``alphas_rel`` (relative to ``beta_max``), large to
     small.
 
@@ -233,6 +272,7 @@ def fit_group_lasso_path(x, y, alphas_rel, group_size, eps_mean=1e-3, preconditi
             centered, so that their mean is positive.
         alphas_rel: Penalties relative to ``beta_max``.
         group_size: Number of consecutive features per group (``1``: plain lasso).
+        rows: Samples used for the fit (boolean mask or indices; default: all), see ``fit_fista``.
         **kwargs: Passed to ``fit_fista``.
 
     Returns:
@@ -249,19 +289,21 @@ def fit_group_lasso_path(x, y, alphas_rel, group_size, eps_mean=1e-3, preconditi
     single = y.ndim == 1
     y = y.reshape(y.shape[0], -1)
     n_feat, n_resp = x.shape[1], y.shape[1]
-    beta_max = compute_beta_max(x, y, group_size)
+    mask = _row_mask(rows, x.shape[0])
+    beta_max = compute_beta_max(x, y, group_size, rows=mask)
     w = jnp.zeros((n_feat, n_resp), _DTYPE)
-    b = jnp.asarray(np.maximum(y.mean(axis=0), eps_mean), _DTYPE)
+    b = jnp.asarray(np.maximum(y[mask].mean(axis=0), eps_mean), _DTYPE)
     y = y.astype(_DTYPE)
 
-    step_w, step_b = fista_steps(x, precondition=precondition, step_scale=step_scale)
+    step_w, step_b = fista_steps(x, precondition=precondition, step_scale=step_scale, rows=mask)
     steps = (np.repeat(step_w.reshape(-1, group_size).min(axis=1), group_size), step_b)  # one step per group
 
     weights, intercepts = np.zeros((n_resp, alphas_rel.size, n_feat), _DTYPE), np.zeros((n_resp, alphas_rel.size))
     infos = [[] for _ in range(n_resp)]
     for a in np.argsort(alphas_rel)[::-1]:  # large penalty first
         t0 = time.time()
-        w, b, info = fit_fista(x, y, w, b, alphas_rel[a] * beta_max, steps, beta_max, group_size, **kwargs)
+        w, b, info = fit_fista(x, y, w, b, alphas_rel[a] * beta_max, steps, beta_max, group_size, rows=mask,
+                               **kwargs)
         weights[:, a], intercepts[:, a] = np.asarray(w).T, np.asarray(b, float)
         dt = time.time() - t0
         for r in range(n_resp):
@@ -271,7 +313,7 @@ def fit_group_lasso_path(x, y, alphas_rel, group_size, eps_mean=1e-3, preconditi
     return weights, intercepts, infos
 
 
-def refit(x, y, w0, b0, alpha_rel, group_size, precondition='jacobi', step_scale=1., **kwargs):
+def refit(x, y, w0, b0, alpha_rel, group_size, precondition='jacobi', step_scale=1., rows=None, **kwargs):
     """Fit each response once at its own penalty ``alpha_rel`` (relative to its ``beta_max`` on ``(x, y)``), starting
     from ``(w0, b0)``, e.g. the model selected on a validation set refitted on all training data.
 
@@ -281,6 +323,7 @@ def refit(x, y, w0, b0, alpha_rel, group_size, precondition='jacobi', step_scale
         w0, b0: Initial weights ``(n_responses, n_features)`` and intercepts ``(n_responses,)``.
         alpha_rel: Penalty per response ``(n_responses,)``, relative to ``beta_max``.
         group_size: Number of consecutive features per group.
+        rows: Samples used for the fit (boolean mask or indices; default: all), see ``fit_fista``.
         **kwargs: Passed to ``fit_fista``.
 
     Returns:
@@ -289,12 +332,13 @@ def refit(x, y, w0, b0, alpha_rel, group_size, precondition='jacobi', step_scale
     """
     x = to_device(x)
     y = np.asarray(y).reshape(np.shape(y)[0], -1)
-    beta_max = compute_beta_max(x, y, group_size)
-    step_w, step_b = fista_steps(x, precondition=precondition, step_scale=step_scale)
+    mask = _row_mask(rows, x.shape[0])
+    beta_max = compute_beta_max(x, y, group_size, rows=mask)
+    step_w, step_b = fista_steps(x, precondition=precondition, step_scale=step_scale, rows=mask)
     steps = (np.repeat(step_w.reshape(-1, group_size).min(axis=1), group_size), step_b)
     t0 = time.time()
     w, b, infos = fit_fista(x, y.astype(_DTYPE), np.asarray(w0, _DTYPE).T, np.asarray(b0, _DTYPE),
-                            np.asarray(alpha_rel) * beta_max, steps, beta_max, group_size, **kwargs)
+                            np.asarray(alpha_rel) * beta_max, steps, beta_max, group_size, rows=mask, **kwargs)
     dt = time.time() - t0
     return np.asarray(w).T, np.asarray(b, float), [dict(info, time_s=dt) for info in infos]
 

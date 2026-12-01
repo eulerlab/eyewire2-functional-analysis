@@ -411,8 +411,8 @@ def plot_retina_orientation(ax, tdist=50, x0=0, y0=0, size=1000, fontsize=14):
     """
     ax.plot([x0 - size / 2, x0 + size / 2], [y0, y0], c='k', solid_capstyle='butt', clip_on=False)
     ax.plot([x0, x0], [y0 - size / 2, y0 + size / 2], c='k', solid_capstyle='butt', clip_on=False)
-    ax.text(x0 - size / 2 - tdist, y0, 'N', c='k', va='center', ha='right', fontsize=fontsize)
-    ax.text(x0 + size / 2 + tdist, y0, 'T', c='k', va='center', ha='left', fontsize=fontsize)
+    ax.text(x0 - size / 2 - tdist, y0, 'T', c='k', va='center', ha='right', fontsize=fontsize)
+    ax.text(x0 + size / 2 + tdist, y0, 'N', c='k', va='center', ha='left', fontsize=fontsize)
     ax.text(x0, y0 - size / 2 - tdist, 'V', c='k', va='top', ha='center', fontsize=fontsize)
     ax.text(x0, y0 + size / 2 + tdist, 'D', c='k', va='bottom', ha='center', fontsize=fontsize)
 

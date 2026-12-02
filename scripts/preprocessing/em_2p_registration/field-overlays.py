@@ -77,7 +77,7 @@ EM_DS = 4  # EM composite: 4 * 16 nm = 64 nm/px
 RES = VOXEL_UM[0] * EM_DS
 GCL_SLICES = ["zp010", "zp022", "zp050", "zp078", "zp090"]
 MARGIN_UM = 4  # EM shown around the field
-OGB = 0  # 2p channel (ch1: SR101)
+OGB, SR101 = 0, 1  # 2p channels: OGB-1 (cells), SR101 (blood vessels)
 CROP_HALF_UM = 11  # gallery crops
 SHIFT_SEARCH_UM = 6  # image-based residual: +- shifts of 2p vs EM nuclei
 SHIFT_STEP_UM = 0.25
@@ -186,7 +186,7 @@ for f in FIELDS:
     err = max(np.abs(im.apply_affine(A_f, np.argwhere(fr["roi_mask"] == -r.roi_id).mean(0)[None])[0]
                      - [r.temporal_nasal_pos_um, r.ventral_dorsal_pos_um]).max() for r in rois.itertuples())
     assert err < 0.05, (f, err)
-    hr = im.load_scan(os.path.join(RAW_2P_DIR, "Raw", f"M1_RR_{f}_HR.smp"), prep, channels=(OGB,))
+    hr = im.load_scan(os.path.join(RAW_2P_DIR, "Raw", f"M1_RR_{f}_HR.smp"), prep, channels=(OGB, SR101))
     A_hr, shift, r0, r1 = register_to_field(hr, fr, A_f)
     A_em = np.array(fits[f]["affine_2p_to_em"])
     n0, n1 = fr["roi_mask"].shape
@@ -632,3 +632,77 @@ for ax, (f, d) in zip(axs, fields.items()):
 axs[0].set_ylabel("EM nucleus shift y (um)")
 plt.tight_layout()
 savefig("04_image_residual.png")
+
+
+# %% [markdown]
+# ## Export for eyewire2-figures
+#
+# Everything `eyewire2-figures/notebooks/plot_em_2p_mapping.ipynb` needs, precomputed, so the figure
+# notebook only loads and plots. Written to `<data-2p>/em_2p_field_overlays/`, per field:
+#
+# - `<field>.npz`: `em` (uint8, EM at the focal plane, 0 = no data, `EM_DS * 16` nm/px) and, on a 2x
+#   coarser grid with the same extent, `ogb` (OGB-1, log scale 0-1) and `sr101` (SR101 with the OGB-1
+#   crosstalk regressed out, in robust SDs of the background), both float16 and NaN outside the scan.
+# - `fields.json`: per field the image extents (EM um: x0, x1, y1, y0), the 2p field outline, and per ROI
+#   its outline, its match class (`roi_match_check.csv`) and the outlines of the matched EM cell
+#   (cell segment piece around the nucleus at the focal plane, and the nucleus).
+#
+# SR101: about half of the OGB-1 signal leaks into the SR101 channel (F4 is almost only leak), so a linear
+# fit SR101 ~ OGB-1 (raw HR scan) is subtracted.
+
+# %%
+import json
+
+EXPORT_DIR = os.path.join(data_loader.DATA_2P, "em_2p_field_overlays")
+os.makedirs(EXPORT_DIR, exist_ok=True)
+TWO_P_DS = 2  # 2p grid: 2 * EM_DS
+
+
+def remove_crosstalk(sr, ogb):
+    """SR101 minus its linear fit on OGB-1, in units of the robust SD of the residual."""
+    a, b = np.polyfit(ogb.ravel().astype(float), sr.ravel().astype(float), 1)
+    res = sr - (a * ogb + b)
+    res = res - np.median(res)
+    return res / (1.4826 * np.median(np.abs(res))), a
+
+
+POLY_TOL_UM = 0.05  # outline simplification (Douglas-Peucker tolerance)
+
+
+def poly(xy):
+    from skimage.measure import approximate_polygon
+    return np.round(approximate_polygon(np.asarray(xy), POLY_TOL_UM), 2).tolist()
+
+
+meta = {}
+for f, d in fields.items():
+    sr, slope = remove_crosstalk(d["hr"].images[SR101], d["hr"].images[OGB])
+    A_win = window_affine(d["win"])
+    r0, r1, c0, c1 = d["win"]
+    shape2 = ((r1 - r0) // TWO_P_DS, (c1 - c0) // TWO_P_DS)
+    A_win2 = im.frame_affine(((c0 + TWO_P_DS / 2) * RES, (r0 + TWO_P_DS / 2) * RES), RES * TWO_P_DS)
+    A_2p = im.compose_affines(d["A_em"], d["A_hr"])
+    ogb = im.warp_into_frame(log_scaled(d["hr"].images[OGB]), A_2p, A_win2, shape2)
+    sr = im.warp_into_frame(sr, A_2p, A_win2, shape2)
+    em = np.where(np.isfinite(d["em01"]), 1 + np.round(d["em01"] * 254), 0).astype(np.uint8)
+    np.savez_compressed(os.path.join(EXPORT_DIR, f"{f}.npz"), em=em, ogb=ogb.astype(np.float16),
+                        sr101=sr.astype(np.float16))
+    ext = window_extent(d["win"])
+    meta[f] = {
+        "em_extent_um": [float(v) for v in ext],
+        "two_p_extent_um": [float(c0 * RES), float(c0 * RES + shape2[1] * TWO_P_DS * RES),
+                            float(r0 * RES + shape2[0] * TWO_P_DS * RES), float(r0 * RES)],
+        "field_outline_um": poly(d["outline"]),
+        "sr101_crosstalk_slope": float(slope),
+        "rois": {str(rid): {"class": d["check"].loc[rid, "class"],
+                            "outline": [poly(xy) for xy in d["rois"][rid]],
+                            "cell": [poly(xy) for xy in d["cells"][rid]["soma"]] if rid in d["cells"] else [],
+                            "nucleus": [poly(xy) for xy in d["cells"][rid]["nucleus"]] if rid in d["cells"] else []}
+                 for rid in d["check"].index},
+    }
+    print(f"{f}: SR101 crosstalk slope {slope:.3f}")
+with open(os.path.join(EXPORT_DIR, "fields.json"), "w") as fh:
+    json.dump({"note": "written by eyewire2-functional-analysis scripts/preprocessing/em_2p_registration/"
+                       "field-overlays.py; coordinates in EM um (x, y), extents as (x0, x1, y1, y0)",
+               "em_px_um": float(RES), "fields": meta}, fh)
+print(f"wrote {EXPORT_DIR}")

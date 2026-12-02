@@ -6,14 +6,17 @@ It holds all decisions from the ROI match review, including the three re-check c
 
 ## Needs Y mounted
 
-- [x] Rerun `roi-match-check.py` on the final sheet (2026-11-26): 369 confirmed, 7 offset, 2 conflict
-  (the two split ROIs GCL0 12 and GCL4 77, as decided), 7 ROIs without an EM cell.
-- [ ] Then rerun `field-overlays.py`. All five fields' focal planes changed, so its EM cache misses
-  and it reads the GCL tile slices on Y (~16 MB per slice, roughly 2-3 GB for all fields).
+- [x] Rerun `roi-match-check.py` on the final sheet (2026-11-26): 355 confirmed, 16 offset
+  (3-5 um off, the alternative nucleus is much farther), 2 conflict (the two split ROIs GCL0 12 and
+  GCL4 77, as decided), 7 ROIs without an EM cell.
+- [x] Rerun `field-overlays.py` on the final sheet (2026-12-02). Image-only residual (2p image vs
+  EM nuclei) 0.3-1.9 um per field; nearest tile slice median 0.7-0.9 um, max 3.9 um off the focal plane.
 
 ## Data
 
-- [ ] Commit or discard the regenerated `em-2p-mapping.py` outputs (rerun with `REFIT = True` on the final sheet):
+- [ ] Upload `<data-2p>/em_2p_field_overlays/` (written by the export section of `field-overlays.py`, read by
+  eyewire2-figures `plot_em_2p_mapping.ipynb`) to the Hugging Face dataset once the figure is final.
+- [x] Commit or discard the regenerated `em-2p-mapping.py` outputs (rerun with `REFIT = True` on the final sheet):
   `2p_roi_estimated_em_coordinates.csv`, `neuroglancer_link.txt`, `figures/01-09`.
 - [ ] Upload to the Hugging Face dataset if wanted. Both are updated only locally in `huggingface/eyewire2-data`:
   - `spreadsheets/... EM-2p-mapping 2026-11-21.csv`

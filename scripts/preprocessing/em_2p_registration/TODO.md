@@ -18,11 +18,13 @@ It holds all decisions from the ROI match review, including the three re-check c
   eyewire2-figures `plot_em_2p_mapping.ipynb`) to the Hugging Face dataset (2026-12-02).
 - [x] Commit or discard the regenerated `em-2p-mapping.py` outputs (rerun with `REFIT = True` on the final sheet):
   `2p_roi_estimated_em_coordinates.csv`, `neuroglancer_link.txt`, `figures/01-09`.
-- [ ] Upload to the Hugging Face dataset if wanted. Both are updated only locally in `huggingface/eyewire2-data`:
+- [x] Upload to the Hugging Face dataset (2026-12-02):
   - `spreadsheets/... EM-2p-mapping 2026-11-21.csv`
   - `data-2p/em_2p_registration.yaml`, re-fit: GCL3's per-field rotation went from 2.1 to 0.0 deg, the rest barely moved
-- [ ] eyewire2-figures still pins the 09-16 mapping sheet in its own `data_config.yaml`;
-  it does read the re-fit `em_2p_registration.yaml`.
+- [x] eyewire2-figures uses the 11-21 mapping sheet (own `version_map_sheet` in its `data_config.yaml`, 2026-12-02);
+  it reads the re-fit `em_2p_registration.yaml`.
+- [x] Skeleton of GCL3 ROI 1's new cell (720575940556735796, calibrated) added to `swc-examples.zip` on Hugging Face
+  (2026-12-02). GCL3 ROI 46's new cell (720575940555111475) is soma-only and has no skeleton to add.
 - [ ] The sheet's `Latest NucID` / `Latest SegID` date from 2026-08-07. The cells added in the review use the
   All Cells 2026-11-12 IDs, and the supervoxel columns were dropped. Refresh the IDs from the nucleus and soma
   coordinates (e.g. eyewire2-datajoint `utils/seg_id_from_coord.py`).

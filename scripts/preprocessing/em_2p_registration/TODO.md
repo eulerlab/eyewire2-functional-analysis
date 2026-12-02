@@ -14,8 +14,8 @@ It holds all decisions from the ROI match review, including the three re-check c
 
 ## Data
 
-- [ ] Upload `<data-2p>/em_2p_field_overlays/` (written by the export section of `field-overlays.py`, read by
-  eyewire2-figures `plot_em_2p_mapping.ipynb`) to the Hugging Face dataset once the figure is final.
+- [x] Upload `<data-2p>/em_2p_field_overlays/` (written by the export section of `field-overlays.py`, read by
+  eyewire2-figures `plot_em_2p_mapping.ipynb`) to the Hugging Face dataset (2026-12-02).
 - [x] Commit or discard the regenerated `em-2p-mapping.py` outputs (rerun with `REFIT = True` on the final sheet):
   `2p_roi_estimated_em_coordinates.csv`, `neuroglancer_link.txt`, `figures/01-09`.
 - [ ] Upload to the Hugging Face dataset if wanted. Both are updated only locally in `huggingface/eyewire2-data`:

@@ -1,0 +1,63 @@
+# Per-field 2p -> EM maps fit by roi-match-check.py. 2p: (temporal_nasal_pos_um, ventral_dorsal_pos_um)
+# of df_rois; EM: (x, y) um. affine_2p_to_em: robust affine on the field's manual matches;
+# _match_free: found without them (blob search + ICP). focal_plane_z_um: (a, b, c) with EM z = a*x + b*y + c.
+GCL0:
+  affine_2p_to_em:
+  - [0.505954, -0.838482, 702.321521]
+  - [-0.892209, -0.712234, -629.426588]
+  affine_2p_to_em_match_free:
+  - [0.50726, -0.836887, 703.967151]
+  - [-0.88594, -0.709137, -623.092969]
+  focal_plane_z_um: [0.046922, -0.11507, 38.525327]
+  sigma_xy_um: 1.261
+  sigma_z_um: 1.14
+  n_matched: 87
+  n_fit_inliers: 85
+GCL1:
+  affine_2p_to_em:
+  - [0.530244, -0.838555, 724.643913]
+  - [-0.884675, -0.720964, -625.14599]
+  affine_2p_to_em_match_free:
+  - [0.529516, -0.838441, 724.121906]
+  - [-0.887619, -0.719278, -626.90424]
+  focal_plane_z_um: [0.025838, -0.131436, 57.50724]
+  sigma_xy_um: 1.137
+  sigma_z_um: 1.528
+  n_matched: 78
+  n_fit_inliers: 78
+GCL2:
+  affine_2p_to_em:
+  - [0.539294, -0.821038, 747.463315]
+  - [-0.962112, -0.728563, -709.954002]
+  affine_2p_to_em_match_free:
+  - [0.534733, -0.822232, 742.604959]
+  - [-0.95947, -0.733402, -708.879445]
+  focal_plane_z_um: [0.009377, -0.035096, 23.958039]
+  sigma_xy_um: 1.492
+  sigma_z_um: 1.655
+  n_matched: 63
+  n_fit_inliers: 63
+GCL3:
+  affine_2p_to_em:
+  - [0.541915, -0.832468, 729.298218]
+  - [-0.952202, -0.762273, -724.997143]
+  affine_2p_to_em_match_free:
+  - [0.543534, -0.8336, 730.208679]
+  - [-0.951615, -0.762684, -724.667009]
+  focal_plane_z_um: [0.034746, -0.011383, 2.80571]
+  sigma_xy_um: 1.0
+  sigma_z_um: 1.256
+  n_matched: 66
+  n_fit_inliers: 65
+GCL4:
+  affine_2p_to_em:
+  - [0.562352, -0.815588, 744.040248]
+  - [-0.879918, -0.705656, -622.775894]
+  affine_2p_to_em_match_free:
+  - [0.562787, -0.815769, 744.223374]
+  - [-0.881552, -0.705852, -623.877801]
+  focal_plane_z_um: [0.040401, -0.103654, 39.346434]
+  sigma_xy_um: 1.023
+  sigma_z_um: 1.266
+  n_matched: 79
+  n_fit_inliers: 78
